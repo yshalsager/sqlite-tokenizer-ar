@@ -1,4 +1,3 @@
 /* Tokenizer scan split. */
-#include "scan/helpers.inc"
-#include "scan/boundary.inc"
+#include "scan/word_break.inc"
 #include "scan/main.inc"

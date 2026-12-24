@@ -199,7 +199,30 @@ def main() -> None:
                 ['218.91idhbtno', '20920،057723'],
             )
             assert_terms(conn, 'tok-division-sign-split', 'رم÷اح', ['رم', 'اح'])
-            assert_terms(conn, 'tok-soft-hyphen-split', 'abc\u00addef', ['abc', 'def'])
+            assert_terms(conn, 'tok-soft-hyphen', 'abc\u00addef', ['abc\u00addef'])
+
+            # Expected terms below were produced by Lucene 9.9.0's ArabicAnalyzer.
+            for text, expected in (
+                ('النبيؐ قال', ['نبيؐ', 'قال']),
+                ('محمدؑ', ['محمدؑ']),
+                ('قال ﷲ تعالى', ['قال', 'ﷲ', 'تعال']),
+                ('ﻻ إله إلا الله', ['ﻻ', 'ال', 'له']),
+                ('می\u200cخواهم', ['می\u200cخواهم']),
+                ('سنة1445هـ', ['سنه1445']),
+                ('É Ünal', ['é', 'ünal']),
+                ('x² ①', ['x']),
+                ('日本語 カタカナ ひら', ['日', '本', '語', 'カタカナ', 'ひ', 'ら']),
+                ('👍🏽 🇸🇦 👨\u200d👩\u200d👧', ['👍🏽', '🇸🇦', '👨\u200d👩\u200d👧']),
+                ('3.5kg 1,234 a.b.c 5:3', ['3.5kg', '1,234', 'a.b.c', '5', '3']),
+                ('ب' * 300, ['ب' * 255, 'ب' * 45]),
+            ):
+                assert_terms(conn, 'lucene-oracle', text, expected)
+
+            stopwords_path = tokenizer_dir / 'assets' / 'lucene_9_9_0' / 'arabic_stopwords.txt'
+            for line in stopwords_path.read_text(encoding='utf-8').splitlines():
+                stopword = line.split('#')[0].strip()
+                if stopword:
+                    assert_terms(conn, 'builtin-stopword', stopword, [])
             assert_terms(conn, 'tok-combining-mark-suppressed', 'الرياض \u0308الرابعة', ['رياض', 'رابع'])
 
             long_ascii = 'a' * 300

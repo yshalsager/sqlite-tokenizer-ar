@@ -82,6 +82,10 @@ static int stem_suffix(uint32_t *s, int len) {
   return len;
 }
 
+static int stem_codepoints_arabic_light(uint32_t *codepoints, int len) {
+  return stem_suffix(codepoints, stem_prefix(codepoints, len));
+}
+
 static int stem_token_arabic_light(const char *in, int nIn, char *out, int outCap) {
   int cpCap = 0;
   if (ar_checked_int_sum(nIn, 1, &cpCap) != SQLITE_OK) {
@@ -93,8 +97,7 @@ static int stem_token_arabic_light(const char *in, int nIn, char *out, int outCa
   }
 
   int len = utf8_to_codepoints(in, nIn, codepoints, cpCap);
-  len = stem_prefix(codepoints, len);
-  len = stem_suffix(codepoints, len);
+  len = stem_codepoints_arabic_light(codepoints, len);
 
   int outLen = codepoints_to_utf8(codepoints, len, out, outCap);
   sqlite3_free(codepoints);

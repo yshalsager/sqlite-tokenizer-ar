@@ -69,6 +69,9 @@ static int arabic_create(void *ctx, const char **argv, int argc, Fts5Tokenizer *
     }
   }
 
+  if (tokenizer->stopwordCount > 1) {
+    qsort(tokenizer->stopwords, (size_t)tokenizer->stopwordCount, sizeof(StopwordTerm), compare_stopwords);
+  }
   *ppOut = (Fts5Tokenizer *)tokenizer;
   return SQLITE_OK;
 }

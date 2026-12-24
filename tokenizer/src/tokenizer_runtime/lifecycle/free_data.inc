@@ -6,7 +6,7 @@ static void arabic_free_tokenizer_data(ArabicTokenizer *tokenizer) {
     sqlite3_free(tokenizer->stemExclusions[i].term);
   }
   for (int i = 0; i < tokenizer->stopwordCount; i++) {
-    sqlite3_free(tokenizer->stopwords[i].term);
+    sqlite3_free((char *)tokenizer->stopwords[i].term);
   }
   sqlite3_free(tokenizer->stemExclusions);
   sqlite3_free(tokenizer->stopwords);

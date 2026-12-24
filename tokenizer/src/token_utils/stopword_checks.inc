@@ -1,19 +1,22 @@
-static int is_stopword(const ArabicTokenizer *tokenizer, const char *token, int nToken) {
-  if (tokenizer->hasCustomStopwords) {
-    for (int i = 0; i < tokenizer->stopwordCount; i++) {
-      const StopwordTerm *stop = &tokenizer->stopwords[i];
-      if (stop->len == nToken && memcmp(token, stop->term, (size_t)nToken) == 0) {
-        return 1;
-      }
-    }
-    return 0;
+static int compare_stopwords(const void *left, const void *right) {
+  const StopwordTerm *a = (const StopwordTerm *)left;
+  const StopwordTerm *b = (const StopwordTerm *)right;
+  if (a->len != b->len) {
+    return a->len < b->len ? -1 : 1;
   }
-
-  for (int i = 0; i < kArabicStopwords99Count; i++) {
-    if (kArabicStopwords99[i].len == nToken && memcmp(token, kArabicStopwords99[i].term, (size_t)nToken) == 0) {
-      return 1;
-    }
-  }
-  return 0;
+  return memcmp(a->term, b->term, (size_t)a->len);
 }
 
+static int is_stopword(const ArabicTokenizer *tokenizer, const char *token, int nToken) {
+  const StopwordTerm *stopwords = kArabicStopwords99;
+  int count = kArabicStopwords99Count;
+  if (tokenizer->hasCustomStopwords) {
+    stopwords = tokenizer->stopwords;
+    count = tokenizer->stopwordCount;
+  }
+  if (count == 0 || nToken > stopwords[count - 1].len) {
+    return 0;
+  }
+  StopwordTerm key = {token, nToken};
+  return bsearch(&key, stopwords, (size_t)count, sizeof(StopwordTerm), compare_stopwords) != NULL;
+}

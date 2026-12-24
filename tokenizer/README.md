@@ -67,14 +67,18 @@ Extension entry points:
 
 The tokenizer follows Lucene ArabicAnalyzer order:
 
-1. Standard-style token segmentation (UTF-8 aware, Arabic/Latin/digits)
-2. lowercase for ASCII
-3. Arabic/Persian digit folding to ASCII digits
+1. UAX #29 word segmentation, following Lucene's `StandardTokenizer` grammar (words longer than 255 UTF-16 units are split)
+2. lowercase
+3. decimal digit folding to ASCII digits
 4. stopword filtering (Lucene Arabic stoplist)
 5. Arabic normalization (diacritics/tatweel removal, alef/yaa/teh-marbouta normalization)
 6. Arabic light stemming
 
 Pinned Lucene references are under `assets/lucene_9_9_0/`.
+Segmentation and folding use Unicode 12.1 tables, the version Lucene 9.9 uses. Regenerate them with `python scripts/generate_unicode_tables.py`.
+
+Upgrading from 0.1.16 or older: segmentation changed, so existing FTS5 indexes must be rebuilt (`INSERT INTO docs(docs) VALUES('rebuild')`, or recreate contentless tables). Previously words split at marks such as `ؐ` and ZWNJ, ligatures such as `ﷲ` and `ﻻ` were dropped, and only ASCII was lowercased.
+
 Those assets are pinned to Lucene `9.9.0` for reproducibility; Lucene `10.4.0` was source-diffed on 2026-06-07 and did not change the ArabicAnalyzer behavior surface used by this tokenizer.
 
 ## Source Layout
@@ -88,7 +92,8 @@ Core source is now split into focused modules under `tokenizer/src`:
 - `token_utils/utf8_transform.inc`: aggregator for UTF-8 transform helpers
 - `token_utils/honorific_expansions.inc`: optional honorific private-use glyph phrase expansion map
 - `token_utils/utf8/codec.inc`: UTF-8 decode/encode helpers
-- `token_utils/utf8/char_classes.inc`: Arabic normalization and token-class helpers
+- `token_utils/unicode_tables.h`: generated word-break classes and case/digit folding (`scripts/generate_unicode_tables.py`)
+- `token_utils/utf8/char_classes.inc`: Arabic normalization, word-class and folding lookups
 - `token_utils/utf8/transformers.inc`: token transform and utility helpers
 - `token_utils/stopword_checks.inc`: stopword lookup helpers (default + custom)
 - `token_utils/analyze_buffer.inc`: analysis buffer collectors used by analyze UDFs
@@ -142,9 +147,7 @@ Core source is now split into focused modules under `tokenizer/src`:
 - `tokenizer_runtime/lifecycle/create.inc`: tokenizer create/options parsing
 - `tokenizer_runtime/lifecycle/delete.inc`: tokenizer delete hook
 - `tokenizer_runtime/tokenizer_scan.inc`: aggregator for FTS5 tokenize scan internals
-- `tokenizer_runtime/scan/helpers.inc`: scanner helper routines (skip/emit helpers)
-- `tokenizer_runtime/scan/boundary.inc`: aggregator for token-boundary scanner helpers
-- `tokenizer_runtime/scan/boundary/scan_token_end.inc`: token-boundary scanner (`scan_token_end(...)`)
+- `tokenizer_runtime/scan/word_break.inc`: UAX #29 word scanner
 - `tokenizer_runtime/scan/main.inc`: `arabic_tokenize(...)` main scan loop
 - `sqlite_tokenizer_ar_init.inc`: extension init + registration plumbing
 - `init/udf_list_core.inc`, `init/udf_list_query.inc`: declarative UDF registration lists

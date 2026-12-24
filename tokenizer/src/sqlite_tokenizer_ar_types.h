@@ -4,7 +4,9 @@
 /* Internal placeholder for analyzer-empty tokens (e.g., tatweel-only terms). */
 #define EMPTY_TERM_SENTINEL "\xEE\x80\x80" /* U+E000 */
 #define EMPTY_TERM_SENTINEL_LEN 3
-#define STANDARD_TOKEN_MAX_CODEPOINTS 255
+/* Lucene's StandardTokenizer splits longer words at this many UTF-16 units. */
+#define TOKEN_MAX_UTF16_UNITS 255
+#define TOKEN_MAX_UTF8_BYTES (TOKEN_MAX_UTF16_UNITS * 3)
 #define LUCENE_MAX_INT4 231
 #define LUCENE_NUM_FREE_VALUES (255 - LUCENE_MAX_INT4)
 
@@ -14,7 +16,7 @@ typedef struct StemExclusionTerm {
 } StemExclusionTerm;
 
 typedef struct StopwordTerm {
-  char *term;
+  const char *term;
   int len;
 } StopwordTerm;
 

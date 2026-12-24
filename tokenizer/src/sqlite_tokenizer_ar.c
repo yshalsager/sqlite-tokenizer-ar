@@ -8,8 +8,8 @@
 #include <string.h>
 #include <math.h>
 
-#include "arabic_stopwords_99.h"
 #include "sqlite_tokenizer_ar_types.h"
+#include "arabic_stopwords_99.h"
 
 SQLITE_EXTENSION_INIT1
 

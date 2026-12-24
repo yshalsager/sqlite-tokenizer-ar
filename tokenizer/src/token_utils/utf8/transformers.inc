@@ -30,33 +30,3 @@ static int transform_token_utf8(const char *in, int nIn, char *out, int outCap, 
   }
   return outPos;
 }
-
-static int is_ascii_underscore_only(const char *token, int nToken) {
-  if (nToken <= 0) {
-    return 0;
-  }
-  for (int i = 0; i < nToken; i++) {
-    if (token[i] != '_') {
-      return 0;
-    }
-  }
-  return 1;
-}
-
-static int contains_tatweel_codepoint(const char *token, int nToken) {
-  int pos = 0;
-  while (pos < nToken) {
-    int consumed = 0;
-    uint32_t cp = 0;
-    if (!utf8_decode(token + pos, nToken - pos, &consumed, &cp)) {
-      pos++;
-      continue;
-    }
-    if (cp == 0x0640) {
-      return 1;
-    }
-    pos += consumed;
-  }
-  return 0;
-}
-
