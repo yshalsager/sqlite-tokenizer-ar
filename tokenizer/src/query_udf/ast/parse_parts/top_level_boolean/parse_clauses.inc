@@ -43,6 +43,115 @@ static int find_first_top_level_operand_end(const char *text, int start, int end
   return 1;
 }
 
+enum { OPERAND_REQUIRED = 1, OPERAND_OPTIONAL = 2, OPERAND_EXCLUDED = 4 };
+
+/* Reads the next whitespace-separated operand. `outBody` skips a leading `-`, which `outRole` already records. */
+static int next_signed_operand(const char *text, int end, int *pos, int *outRole, int *outStart, int *outBody, int *outEnd) {
+  int start = *pos;
+  while (start < end && isspace((unsigned char)text[start])) {
+    start++;
+  }
+  if (start >= end) {
+    return 0;
+  }
+  int body = start;
+  *outRole = text[start] == '+' ? OPERAND_REQUIRED : text[start] == '-' ? OPERAND_EXCLUDED : OPERAND_OPTIONAL;
+  if (*outRole != OPERAND_OPTIONAL) {
+    body++;
+    while (body < end && isspace((unsigned char)text[body])) {
+      body++;
+    }
+  }
+  if (!find_first_top_level_operand_end(text, body, end, outEnd)) {
+    return -1;
+  }
+  *outStart = start;
+  *outBody = *outRole == OPERAND_EXCLUDED ? body : start;
+  *pos = *outEnd;
+  return 1;
+}
+
+/* Collects the operands with one of `roles`, skipping the first `skip` and taking at most `take`, into one clause. */
+static int gather_signed_operands(
+    const char *text, int start, int end, int roles, int skip, int take, const char *occur, ParsedSimpleAstClause *out) {
+  int pos = start;
+  int role = 0;
+  int operandStart = 0;
+  int body = 0;
+  int operandEnd = 0;
+  int count = 0;
+  int length = 0;
+  while (count < take && next_signed_operand(text, end, &pos, &role, &operandStart, &body, &operandEnd) == 1) {
+    if ((role & roles) == 0 || skip-- > 0) {
+      continue;
+    }
+    if (take == 1) {
+      return parse_simple_operand_clause(text, operandStart, operandEnd, out);
+    }
+    int nBody = operandEnd - body;
+    if (length + nBody + 1 >= (int)sizeof(out->value)) {
+      return 0;
+    }
+    if (count++ > 0) {
+      out->value[length++] = ' ';
+    }
+    memcpy(out->value + length, text + body, (size_t)nBody);
+    length += nBody;
+  }
+  out->value[length] = '\0';
+  out->nValue = length;
+  out->occur = occur;
+  out->nOccur = (int)strlen(occur);
+  out->kind = "group";
+  out->nKind = 5;
+  out->hasScope = 0;
+  return length > 0;
+}
+
+/*
+ * A query becomes a tree of pairs, and an optional group cannot require or exclude anything outside itself.
+ * Splitting `+a b -c` by role instead of by position keeps every sign effective.
+ * Returns 0 when there is nothing to regroup and -1 when the query is malformed.
+ */
+static int parse_signed_operands(const char *text, int start, int end, ParsedSimpleAstClause *left, ParsedSimpleAstClause *right) {
+  int pos = start;
+  int role = 0;
+  int operandStart = 0;
+  int body = 0;
+  int operandEnd = 0;
+  int required = 0;
+  int optional = 0;
+  int excluded = 0;
+  int rc;
+  while ((rc = next_signed_operand(text, end, &pos, &role, &operandStart, &body, &operandEnd)) == 1) {
+    required += role == OPERAND_REQUIRED;
+    optional += role == OPERAND_OPTIONAL;
+    excluded += role == OPERAND_EXCLUDED;
+  }
+  if (rc < 0) {
+    return -1;
+  }
+  int wanted = required + optional;
+  if (required + excluded == 0 || wanted + excluded < 3) {
+    return 0;
+  }
+  int ok;
+  if (excluded > 0 && wanted > 0) {
+    ok = gather_signed_operands(text, start, end, OPERAND_REQUIRED | OPERAND_OPTIONAL, 0, wanted, "SHOULD", left) &&
+         gather_signed_operands(text, start, end, OPERAND_EXCLUDED, 0, excluded, "MUST_NOT", right);
+  } else if (excluded > 0) {
+    ok = gather_signed_operands(text, start, end, OPERAND_EXCLUDED, 0, 1, "MUST_NOT", left) &&
+         gather_signed_operands(text, start, end, OPERAND_EXCLUDED, 1, excluded - 1, "MUST_NOT", right);
+  } else if (optional > 0) {
+    ok = gather_signed_operands(text, start, end, OPERAND_REQUIRED, 0, required, "MUST", left) &&
+         gather_signed_operands(text, start, end, OPERAND_OPTIONAL, 0, optional, "SHOULD", right);
+  } else {
+    ok = gather_signed_operands(text, start, end, OPERAND_REQUIRED, 0, 1, "MUST", left) &&
+         gather_signed_operands(text, start, end, OPERAND_REQUIRED, 1, required - 1, "MUST", right);
+  }
+  return ok ? 1 : -1;
+}
+
 static int parse_simple_query_ast_clauses(
     const char *query,
     int nQuery,
@@ -76,6 +185,12 @@ static int parse_simple_query_ast_clauses(
       }
       *outCount = 1;
       return 1;
+    }
+
+    int signedRc = parse_signed_operands(query, start, end, left, right);
+    if (signedRc != 0) {
+      *outCount = 2;
+      return signedRc > 0;
     }
 
     int firstEnd = 0;

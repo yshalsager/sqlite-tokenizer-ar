@@ -45,6 +45,7 @@ Lucene query parser, AST, and planner that compiles to SQLite FTS5 execution pla
   - required/prohibited clauses (`+term`, `-term`, `+ "phrase"`, `- "phrase"`) with Lucene-like matching semantics:
     - `+` clauses are required
     - `-` clauses are excluded
+    - in a list of three or more clauses, signs apply to the whole list, not only to neighbouring clauses
     - pure negative queries return no hits
   - phrase queries (`"..."`, escaped quotes `\"`, and `"..."~N` mapped to FTS5 `NEAR(...)` expressions) with escaped-quote phrases routed through the same phrase BM25 scorer as equivalent unescaped phrases
   - field-scoped terms (`page:...`, `title:...`); escaped field separator (`\:`) is treated as literal text
