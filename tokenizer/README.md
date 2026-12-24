@@ -103,7 +103,6 @@ Core source is now split into focused modules under `tokenizer/src`:
 - `udf_core/analyze/helpers/json_builder.inc`: shared JSON builder helpers
 - `udf_core/analyze/helpers/normalize_core.inc`: normalize/sensitive helper primitives
 - `udf_core/analyze/udf_analyze.inc`: `analyze_json` + `analyze_positions_json` UDFs
-- `udf_core/analyze/udf_analyze/*.inc`: analyze UDF entrypoint implementations
 - `udf_core/analyze/udf_normalize_sensitive.inc`: `normalize` + `has_sensitive_forms` UDFs
 - `udf_core/wildcard_levenshtein.inc`: wildcard + Levenshtein helpers
 - `udf_core/wildcard/shared.inc`: wildcard and UTF-8/codepoint utility helpers
