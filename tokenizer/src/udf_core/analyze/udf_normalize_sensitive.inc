@@ -1860,29 +1860,11 @@ static void udf_sqlite_tokenizer_ar_highlight_normalized_matches(sqlite3_context
   if (strcmp(mode, "phrase") == 0) {
     char *phrase = NULL;
     int nPhrase = 0;
-    if (terms.count == 1 && terms.lens[0] > 0) {
-      int phraseCap = 0;
-      if (ar_checked_int_sum(terms.lens[0], 1, &phraseCap) != SQLITE_OK) {
-        json_string_array_free(&terms);
-        sqlite3_result_error_toobig(context);
-        return;
-      }
-      phrase = sqlite3_malloc64((sqlite3_uint64)phraseCap);
-      if (phrase == NULL) {
-        json_string_array_free(&terms);
-        sqlite3_result_error_nomem(context);
-        return;
-      }
-      memcpy(phrase, terms.items[0], (size_t)terms.lens[0]);
-      phrase[terms.lens[0]] = '\0';
-      nPhrase = terms.lens[0];
-    } else {
-      rc = join_json_terms_with_space(&terms, &phrase, &nPhrase);
-      if (rc != SQLITE_OK) {
-        json_string_array_free(&terms);
-        sqlite3_result_error_nomem(context);
-        return;
-      }
+    rc = join_json_terms_with_space(&terms, &phrase, &nPhrase);
+    if (rc != SQLITE_OK) {
+      json_string_array_free(&terms);
+      sqlite3_result_error_nomem(context);
+      return;
     }
     if (nPhrase <= 0 || phrase == NULL) {
       requirementsMet = 0;
@@ -2035,27 +2017,7 @@ static void udf_sqlite_tokenizer_ar_highlight_analyzed_matches(sqlite3_context *
     if (strcmp(mode, "phrase") == 0) {
       char *phrase = NULL;
       int nPhrase = 0;
-      if (rawTerms.count == 1 && rawTerms.lens[0] > 0) {
-        int phraseCap = 0;
-        if (ar_checked_int_sum(rawTerms.lens[0], 1, &phraseCap) != SQLITE_OK) {
-          json_string_array_free(&rawTerms);
-          sqlite3_free(candidates);
-          sqlite3_result_error_toobig(context);
-          return;
-        }
-        phrase = sqlite3_malloc64((sqlite3_uint64)phraseCap);
-        if (phrase == NULL) {
-          json_string_array_free(&rawTerms);
-          sqlite3_free(candidates);
-          sqlite3_result_error_nomem(context);
-          return;
-        }
-        memcpy(phrase, rawTerms.items[0], (size_t)rawTerms.lens[0]);
-        phrase[rawTerms.lens[0]] = '\0';
-        nPhrase = rawTerms.lens[0];
-      } else {
-        rc = join_json_terms_with_space(&rawTerms, &phrase, &nPhrase);
-      }
+      rc = join_json_terms_with_space(&rawTerms, &phrase, &nPhrase);
       if (rc == SQLITE_OK && phrase != NULL && nPhrase > 0) {
         rc = collect_normalized_match_spans(text, nText, phrase, nPhrase, 1, 1, limit, &candidates, &candidateCount, &candidateCap, &rawMatches);
       }
