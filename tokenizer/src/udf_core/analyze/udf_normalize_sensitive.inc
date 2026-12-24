@@ -1818,94 +1818,63 @@ static int render_text_with_marker_spans(
     int nEndMarker,
     char **outText,
     int *outLen) {
-  uint32_t *textCps = NULL;
-  uint32_t *startCps = NULL;
-  uint32_t *endCps = NULL;
-  int textLen = 0;
-  int startLen = 0;
-  int endLen = 0;
-  int rc = decode_text_to_codepoints(text, nText, &textCps, &textLen);
-  if (rc != SQLITE_OK) {
-    return rc;
-  }
-  rc = decode_text_to_codepoints(startMarker, nStartMarker, &startCps, &startLen);
-  if (rc != SQLITE_OK) {
-    sqlite3_free(textCps);
-    return rc;
-  }
-  rc = decode_text_to_codepoints(endMarker, nEndMarker, &endCps, &endLen);
-  if (rc != SQLITE_OK) {
-    sqlite3_free(textCps);
-    sqlite3_free(startCps);
-    return rc;
+  const char *markers[] = {startMarker, endMarker};
+  int lengths[] = {nStartMarker, nEndMarker};
+  char *clean[2] = {NULL, NULL};
+  int sizes[2] = {0, 0};
+  sqlite3_int64 markerChars = 0;
+  int rc = SQLITE_OK;
+  for (int i = 0; i < 2; i++) {
+    uint32_t *cps = NULL;
+    int count = 0;
+    rc = decode_text_to_codepoints(markers[i], lengths[i], &cps, &count);
+    if (rc == SQLITE_OK) {
+      markerChars += count;
+      rc = encode_codepoints_to_utf8_text(cps, count, &clean[i], &sizes[i]);
+    }
+    sqlite3_free(cps);
+    if (rc != SQLITE_OK) {
+      sqlite3_free(clean[0]);
+      return rc;
+    }
   }
 
-  int markerLen = 0;
-  if (ar_checked_int_sum(startLen, endLen, &markerLen) != SQLITE_OK) {
-    sqlite3_free(textCps);
-    sqlite3_free(startCps);
-    sqlite3_free(endCps);
+  sqlite3_str *out = sqlite3_str_new(NULL);
+  int pos = 0;
+  int index = 0;
+  /* Spans use codepoint offsets. Copy valid UTF-8 runs, skipping malformed bytes as the decoder does. */
+  for (int i = 0; i <= spanCount; i++) {
+    for (int edge = 0; edge < 2; edge++) {
+      int target = i == spanCount ? INT_MAX : (edge == 0 ? spans[i].start : spans[i].end);
+      int start = pos;
+      while (pos < nText && index < target) {
+        uint32_t cp;
+        int width;
+        if (utf8_decode(text + pos, nText - pos, &width, &cp)) {
+          pos += width;
+          index++;
+        } else {
+          sqlite3_str_append(out, text + start, pos - start);
+          start = ++pos;
+        }
+      }
+      sqlite3_str_append(out, text + start, pos - start);
+      if (i == spanCount) {
+        break;
+      }
+      sqlite3_str_append(out, clean[edge], sizes[edge]);
+    }
+  }
+  sqlite3_free(clean[0]);
+  sqlite3_free(clean[1]);
+  *outLen = sqlite3_str_length(out);
+  *outText = sqlite3_str_finish(out);
+  if (markerChars * spanCount + index > (INT_MAX - 4) / 4) {
+    sqlite3_free(*outText);
+    *outText = NULL;
     return SQLITE_TOOBIG;
   }
-  sqlite3_int64 markerTotal = (sqlite3_int64)spanCount * markerLen;
-  int textAndMarkers = 0;
-  if (ar_checked_int_sum(textLen, markerTotal, &textAndMarkers) != SQLITE_OK) {
-    sqlite3_free(textCps);
-    sqlite3_free(startCps);
-    sqlite3_free(endCps);
-    return SQLITE_TOOBIG;
-  }
-  int outCap = 0;
-  if (ar_checked_int_sum(textAndMarkers, 4, &outCap) != SQLITE_OK || outCap < 4) {
-    sqlite3_free(textCps);
-    sqlite3_free(startCps);
-    sqlite3_free(endCps);
-    return SQLITE_TOOBIG;
-  }
-  uint32_t *outCps = ar_malloc_array(outCap, sizeof(uint32_t));
-  if (outCps == NULL) {
-    sqlite3_free(textCps);
-    sqlite3_free(startCps);
-    sqlite3_free(endCps);
-    return SQLITE_NOMEM;
-  }
-
-  int outPos = 0;
-  int cursor = 0;
-  for (int i = 0; i < spanCount; i++) {
-    int start = spans[i].start;
-    int end = spans[i].end;
-    if (start < cursor) {
-      start = cursor;
-    }
-    if (start > textLen) {
-      start = textLen;
-    }
-    if (end < start) {
-      end = start;
-    }
-    if (end > textLen) {
-      end = textLen;
-    }
-    memcpy(outCps + outPos, textCps + cursor, (size_t)(start - cursor) * sizeof(uint32_t));
-    outPos += start - cursor;
-    memcpy(outCps + outPos, startCps, (size_t)startLen * sizeof(uint32_t));
-    outPos += startLen;
-    memcpy(outCps + outPos, textCps + start, (size_t)(end - start) * sizeof(uint32_t));
-    outPos += end - start;
-    memcpy(outCps + outPos, endCps, (size_t)endLen * sizeof(uint32_t));
-    outPos += endLen;
-    cursor = end;
-  }
-  memcpy(outCps + outPos, textCps + cursor, (size_t)(textLen - cursor) * sizeof(uint32_t));
-  outPos += textLen - cursor;
-
-  rc = encode_codepoints_to_utf8_text(outCps, outPos, outText, outLen);
-  sqlite3_free(textCps);
-  sqlite3_free(startCps);
-  sqlite3_free(endCps);
-  sqlite3_free(outCps);
-  return rc;
+  return *outText == NULL ? SQLITE_NOMEM : SQLITE_OK;
 }
 
 static void udf_sqlite_tokenizer_ar_highlight_normalized_matches(sqlite3_context *context, int argc, sqlite3_value **argv) {
