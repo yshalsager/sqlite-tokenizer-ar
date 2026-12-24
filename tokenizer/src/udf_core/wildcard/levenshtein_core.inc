@@ -23,57 +23,41 @@ static int levenshtein_codepoints(const uint32_t *a, int nA, const uint32_t *b, 
     return nA;
   }
 
-  int cols = 0;
-  if (ar_checked_int_sum(nB, 1, &cols) != SQLITE_OK) {
+  int local[64];
+  int *row = nB < 64 ? local : ar_malloc_array(nB + 1, sizeof(int));
+  if (row == NULL) {
     return -1;
   }
-  int *prev = ar_malloc_array(cols, sizeof(int));
-  int *curr = ar_malloc_array(cols, sizeof(int));
-  if (prev == NULL || curr == NULL) {
-    sqlite3_free(prev);
-    sqlite3_free(curr);
-    return -1;
-  }
-
   for (int j = 0; j <= nB; j++) {
-    prev[j] = j;
+    row[j] = j;
   }
-
+  int distance = levenshtein_over_limit(maxEdits);
   for (int i = 1; i <= nA; i++) {
-    curr[0] = i;
-    int minInRow = curr[0];
+    int diagonal = row[0];
+    int minInRow = row[0] = i;
     for (int j = 1; j <= nB; j++) {
-      int cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
-      int deletion = prev[j] + 1;
-      int insertion = curr[j - 1] + 1;
-      int substitution = prev[j - 1] + cost;
-      int best = deletion;
-      if (insertion < best) {
-        best = insertion;
+      int best = diagonal + (a[i - 1] != b[j - 1]);
+      diagonal = row[j];
+      if (row[j] + 1 < best) {
+        best = row[j] + 1;
       }
-      if (substitution < best) {
-        best = substitution;
+      if (row[j - 1] + 1 < best) {
+        best = row[j - 1] + 1;
       }
-      curr[j] = best;
+      row[j] = best;
       if (best < minInRow) {
         minInRow = best;
       }
     }
     if (minInRow > maxEdits) {
-      sqlite3_free(prev);
-      sqlite3_free(curr);
-      return levenshtein_over_limit(maxEdits);
+      break;
     }
-    int *tmp = prev;
-    prev = curr;
-    curr = tmp;
+    if (i == nA && row[nB] <= maxEdits) {
+      distance = row[nB];
+    }
   }
-
-  int distance = prev[nB];
-  sqlite3_free(prev);
-  sqlite3_free(curr);
-  if (distance > maxEdits) {
-    return levenshtein_over_limit(maxEdits);
+  if (row != local) {
+    sqlite3_free(row);
   }
   return distance;
 }

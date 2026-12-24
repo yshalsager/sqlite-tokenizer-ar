@@ -69,29 +69,27 @@ static void udf_sqlite_tokenizer_ar_levenshtein(sqlite3_context *context, int ar
     sqlite3_result_null(context);
     return;
   }
-  if (maxEdits < 0) {
-    maxEdits = 0;
-  }
-
   int leftCap = 0;
   int rightCap = 0;
   if (ar_checked_int_sum(nLeft, 1, &leftCap) != SQLITE_OK || ar_checked_int_sum(nRight, 1, &rightCap) != SQLITE_OK) {
     sqlite3_result_error(context, "input too large", -1);
     return;
   }
-  uint32_t *leftCodepoints = ar_malloc_array(leftCap, sizeof(uint32_t));
-  uint32_t *rightCodepoints = ar_malloc_array(rightCap, sizeof(uint32_t));
-  if (leftCodepoints == NULL || rightCodepoints == NULL) {
-    sqlite3_free(leftCodepoints);
-    sqlite3_free(rightCodepoints);
-    sqlite3_result_error_nomem(context);
-    return;
+  uint32_t leftLocal[64], rightLocal[64];
+  uint32_t *leftCodepoints = leftCap <= 64 ? leftLocal : ar_malloc_array(leftCap, sizeof(uint32_t));
+  uint32_t *rightCodepoints = rightCap <= 64 ? rightLocal : ar_malloc_array(rightCap, sizeof(uint32_t));
+  int distance = -1;
+  if (leftCodepoints != NULL && rightCodepoints != NULL) {
+    int nLeftCodepoints = utf8_to_codepoints(left, nLeft, leftCodepoints, leftCap);
+    int nRightCodepoints = utf8_to_codepoints(right, nRight, rightCodepoints, rightCap);
+    distance = levenshtein_codepoints(leftCodepoints, nLeftCodepoints, rightCodepoints, nRightCodepoints, maxEdits);
   }
-  int nLeftCodepoints = utf8_to_codepoints(left, nLeft, leftCodepoints, leftCap);
-  int nRightCodepoints = utf8_to_codepoints(right, nRight, rightCodepoints, rightCap);
-  int distance = levenshtein_codepoints(leftCodepoints, nLeftCodepoints, rightCodepoints, nRightCodepoints, maxEdits);
-  sqlite3_free(leftCodepoints);
-  sqlite3_free(rightCodepoints);
+  if (leftCodepoints != leftLocal) {
+    sqlite3_free(leftCodepoints);
+  }
+  if (rightCodepoints != rightLocal) {
+    sqlite3_free(rightCodepoints);
+  }
   if (distance < 0) {
     sqlite3_result_error_nomem(context);
     return;
