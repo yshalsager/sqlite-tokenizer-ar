@@ -64,11 +64,22 @@ static int plan_query_append_raw_terms(
 }
 
 static int plan_query_append_verify_phrases(
-    const char *query, int nQuery, char **json, int *nJson, int *jsonCap, int *count) {
+    PlanQueryContext *plan, const char *query, int nQuery, char **json, int *nJson, int *jsonCap, int *count) {
   SnippetQueryStringList phrases;
   memset(&phrases, 0, sizeof(phrases));
   int rc = snippet_query_collect_from_query_recursive(query, nQuery, NULL, &phrases, 1, 0);
   for (int i = 0; rc == SQLITE_OK && i < phrases.count; i++) {
+    ExecutePhraseTerm *analyzed = NULL;
+    int analyzedCount = 0;
+    rc = execute_query_collect_phrase_terms_with_tokenizer(
+        plan->tokenizer, phrases.items[i], phrases.itemLens[i], &analyzed, &analyzedCount);
+    execute_query_free_phrase_terms(analyzed, analyzedCount);
+    if (rc != SQLITE_OK) {
+      break;
+    }
+    if (analyzedCount == 0) {
+      continue; /* left out of the MATCH template too */
+    }
     char *termsJson = NULL;
     int nTermsJson = 0;
     int termsJsonCap = 0;
@@ -249,7 +260,7 @@ static void udf_sqlite_tokenizer_ar_plan_query_json(sqlite3_context *context, in
     rc = SQLITE_OK;
   }
   if (rc == SQLITE_OK && unsupported == NULL) {
-    rc = plan_query_append_verify_phrases(query, nQuery, &verifyJson, &nVerifyJson, &verifyJsonCap, &verifyCount);
+    rc = plan_query_append_verify_phrases(&plan, query, nQuery, &verifyJson, &nVerifyJson, &verifyJsonCap, &verifyCount);
   }
   const char *verifyUnsupported = NULL;
   if (rc == SQLITE_OK && verifyCount > 0) {

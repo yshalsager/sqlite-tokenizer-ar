@@ -1,7 +1,7 @@
 static int parse_decimal_number_span(const char *text, int start, int end, int *outNext) {
   int idx = start;
   int intDigits = 0;
-  while (idx < end && isdigit((unsigned char)text[idx])) {
+  while (idx < end && is_ascii_digit((unsigned char)text[idx])) {
     idx++;
     intDigits++;
   }
@@ -11,7 +11,7 @@ static int parse_decimal_number_span(const char *text, int start, int end, int *
   if (idx < end && text[idx] == '.') {
     idx++;
     int fracDigits = 0;
-    while (idx < end && isdigit((unsigned char)text[idx])) {
+    while (idx < end && is_ascii_digit((unsigned char)text[idx])) {
       idx++;
       fracDigits++;
     }

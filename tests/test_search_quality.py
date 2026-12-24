@@ -1,4 +1,5 @@
 import json
+import locale
 import sqlite3
 import time
 import unittest
@@ -84,6 +85,7 @@ class ExecuteQueryTest(unittest.TestCase):
                 '-alpha -beta -gamma': [],
                 'alpha -+beta -gamma': [2],
                 'alpha --beta -gamma': [2],
+                'alpha +-beta': [2],
                 '+(alpha gamma) + beta - "beta gamma"': [4],
             },
         )
@@ -93,6 +95,31 @@ class ExecuteQueryTest(unittest.TestCase):
             ['كتاب في الفقه', 'كتاب الفقه', 'كتاب جديد الفقه', 'الفقه كتاب'],
             {'"كتاب الفقه"': [2], '"كتاب في الفقه"': [1, 3], '"كتاب الفقه"~1': [1, 2, 3]},
         )
+
+    def test_long_phrases_in_boolean_queries(self):
+        self.check(
+            ['كتاب في الفقه الإسلامي مفيد', 'alpha beta gamma delta', 'alpha beta x gamma delta'],
+            {
+                '"كتاب في الفقه الإسلامي مفيد" AND مف*': [1],
+                '"alpha beta gamma delta"~1 AND alp*': [2, 3],
+                '"alpha beta gamma delta" AND alp*': [2],
+            },
+        )
+
+    def test_patterns_keep_letters_the_index_keeps(self):
+        self.check(['رحمٰن', 'رحمن', 'کتاب', 'كتاب'], {'رحمٰ?': [1], '*حمٰن': [1], 'رحمٰن~0': [1], 'کت*': [3], 'كت*': [4]})
+
+    def test_fuzzy_stopword(self):
+        self.check(['فيل', 'قلم'], {'في~1': [1]})
+
+    def test_utf8_locale_does_not_split_characters(self):
+        previous = locale.setlocale(locale.LC_CTYPE)
+        self.addCleanup(locale.setlocale, locale.LC_CTYPE, previous)
+        try:
+            locale.setlocale(locale.LC_CTYPE, 'en_US.UTF-8')
+        except locale.Error:
+            self.skipTest('no en_US.UTF-8 locale')
+        self.check(['2024', '٢٠٢٤', '24'], {'٢٠٢٤': [1, 2], '+٢٠٢٤ -24 -25': [1, 2]})
 
     def test_many_words(self):
         words = [f'word{i}' for i in range(25)]
@@ -106,6 +133,7 @@ class ExecuteQueryTest(unittest.TestCase):
 
     def test_analyzed_prefix_in_page_text_is_ordinary_text(self):
         self.check(['\ue001بر الوالدين واجب', 'بر الوالدين واجب'], {'"بر الوالدين"': [1, 2]})
+        self.check(['\ue001الكتاب'], {'\ue001الكتاب': [1], '(\ue001الكتاب)': [1]})
         conn = connect()
         analyzed = scalar(conn, 'SELECT sqlite_tokenizer_ar_analyze_json(?)', '\ue001الكتاب في')
         self.assertEqual(json.loads(analyzed), ['كتاب'])
@@ -116,6 +144,10 @@ class ExecuteQueryTest(unittest.TestCase):
         sql = "SELECT sqlite_tokenizer_ar_plan_query_json(?,'page','{}')"
         planned = json.loads(scalar(connect(), sql, 'كتاب -"كتاب في الفقه"'))
         self.assertEqual(planned['unsupported'], ['verification_boolean'])
+
+    def test_plan_does_not_verify_dropped_phrases(self):
+        sql = "SELECT sqlite_tokenizer_ar_plan_query_json(?,'page','{}')"
+        self.assertEqual(json.loads(scalar(connect(), sql, 'كتاب AND "في"'))['verify'], [])
 
     def test_deep_queries_parse_and_plan(self):
         conn = connect()

@@ -10,7 +10,7 @@ static int parse_simple_operand_token_clause(
       idx++;
       continue;
     }
-    if (isspace((unsigned char)text[idx])) {
+    if (is_ascii_space((unsigned char)text[idx])) {
       return 0;
     }
     if (text[idx] == '(' || text[idx] == ')' || text[idx] == '\t') {

@@ -17,7 +17,7 @@ static int maybe_append_boosted_group_span(
   }
   idx++;
   int boostStart = idx;
-  while (idx < nQuery && (isdigit((unsigned char)query[idx]) || query[idx] == '.')) {
+  while (idx < nQuery && (is_ascii_digit((unsigned char)query[idx]) || query[idx] == '.')) {
     idx++;
   }
   int nBoostRaw = idx - boostStart;
@@ -65,10 +65,10 @@ static int maybe_append_boosted_group_span(
 
   int innerStart = openIdx + 1;
   int innerEnd = closeIdx;
-  while (innerStart < innerEnd && isspace((unsigned char)query[innerStart])) {
+  while (innerStart < innerEnd && is_ascii_space((unsigned char)query[innerStart])) {
     innerStart++;
   }
-  while (innerEnd > innerStart && isspace((unsigned char)query[innerEnd - 1])) {
+  while (innerEnd > innerStart && is_ascii_space((unsigned char)query[innerEnd - 1])) {
     innerEnd--;
   }
   if (innerEnd <= innerStart) {

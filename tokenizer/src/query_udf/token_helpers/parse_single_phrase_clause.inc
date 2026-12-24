@@ -68,7 +68,7 @@ static void udf_sqlite_tokenizer_ar_parse_single_phrase_clause_json(sqlite3_cont
   if (idx < nQuery && query[idx] == '~') {
     idx++;
     int slopStart = idx;
-    while (idx < nQuery && isdigit((unsigned char)query[idx])) {
+    while (idx < nQuery && is_ascii_digit((unsigned char)query[idx])) {
       idx++;
     }
     if (idx <= slopStart) {
@@ -105,7 +105,7 @@ static void udf_sqlite_tokenizer_ar_parse_single_phrase_clause_json(sqlite3_cont
     idx = boostEnd;
   }
 
-  while (idx < nQuery && isspace((unsigned char)query[idx])) {
+  while (idx < nQuery && is_ascii_space((unsigned char)query[idx])) {
     idx++;
   }
   if (idx != nQuery) {

@@ -27,7 +27,7 @@ static int parse_simple_operand_group_clause(
     }
     idx = boostEnd;
   }
-  while (idx < e && isspace((unsigned char)text[idx])) {
+  while (idx < e && is_ascii_space((unsigned char)text[idx])) {
     idx++;
   }
   if (idx != e) {

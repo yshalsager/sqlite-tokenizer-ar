@@ -25,7 +25,7 @@ static int parse_field_group_prefix_and_scope(
       nOccurText = 8;
     }
     idx++;
-    while (idx < spanEnd && isspace((unsigned char)query[idx])) {
+    while (idx < spanEnd && is_ascii_space((unsigned char)query[idx])) {
       idx++;
     }
     if (idx >= spanEnd) {
@@ -34,7 +34,7 @@ static int parse_field_group_prefix_and_scope(
   }
 
   int scopeStart = idx;
-  while (idx < spanEnd && query[idx] != ':' && !isspace((unsigned char)query[idx])) {
+  while (idx < spanEnd && query[idx] != ':' && !is_ascii_space((unsigned char)query[idx])) {
     idx++;
   }
   if (idx >= spanEnd || query[idx] != ':') {

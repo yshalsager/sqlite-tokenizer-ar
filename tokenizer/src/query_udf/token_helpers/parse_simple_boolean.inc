@@ -4,7 +4,7 @@ static int is_simple_boolean_token_plain(const char *token, int nToken) {
   }
   for (int i = 0; i < nToken; i++) {
     unsigned char ch = (unsigned char)token[i];
-    if (isspace((int)ch)) {
+    if (is_ascii_space((int)ch)) {
       return 0;
     }
     if (ch == '"' || ch == '(' || ch == ')' || ch == ':' || ch == '*' || ch == '?' || ch == '~' || ch == '^' || ch == '+' ||
@@ -82,11 +82,11 @@ static void udf_sqlite_tokenizer_ar_parse_simple_boolean_json(sqlite3_context *c
   }
 
   int start = 0;
-  while (start < nQuery && isspace((unsigned char)query[start])) {
+  while (start < nQuery && is_ascii_space((unsigned char)query[start])) {
     start++;
   }
   int end = nQuery;
-  while (end > start && isspace((unsigned char)query[end - 1])) {
+  while (end > start && is_ascii_space((unsigned char)query[end - 1])) {
     end--;
   }
   if (end <= start) {
@@ -103,31 +103,31 @@ static void udf_sqlite_tokenizer_ar_parse_simple_boolean_json(sqlite3_context *c
   }
 
   int i = 0;
-  while (i < nTrimmed && isspace((unsigned char)trimmed[i])) {
+  while (i < nTrimmed && is_ascii_space((unsigned char)trimmed[i])) {
     i++;
   }
   int leftStart = i;
-  while (i < nTrimmed && !isspace((unsigned char)trimmed[i])) {
+  while (i < nTrimmed && !is_ascii_space((unsigned char)trimmed[i])) {
     i++;
   }
   int nLeft = i - leftStart;
-  while (i < nTrimmed && isspace((unsigned char)trimmed[i])) {
+  while (i < nTrimmed && is_ascii_space((unsigned char)trimmed[i])) {
     i++;
   }
   int opStart = i;
-  while (i < nTrimmed && !isspace((unsigned char)trimmed[i])) {
+  while (i < nTrimmed && !is_ascii_space((unsigned char)trimmed[i])) {
     i++;
   }
   int nOp = i - opStart;
-  while (i < nTrimmed && isspace((unsigned char)trimmed[i])) {
+  while (i < nTrimmed && is_ascii_space((unsigned char)trimmed[i])) {
     i++;
   }
   int rightStart = i;
-  while (i < nTrimmed && !isspace((unsigned char)trimmed[i])) {
+  while (i < nTrimmed && !is_ascii_space((unsigned char)trimmed[i])) {
     i++;
   }
   int nRight = i - rightStart;
-  while (i < nTrimmed && isspace((unsigned char)trimmed[i])) {
+  while (i < nTrimmed && is_ascii_space((unsigned char)trimmed[i])) {
     i++;
   }
   if (nLeft <= 0 || nOp <= 0 || nRight <= 0 || i != nTrimmed) {

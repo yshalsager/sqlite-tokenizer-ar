@@ -21,10 +21,10 @@ static int parse_runtime_field_for_boosted_group(
 static int trim_ascii_space_bounds(const char *text, int nText, int *startOut, int *endOut) {
   int start = 0;
   int end = nText;
-  while (start < end && isspace((unsigned char)text[start])) {
+  while (start < end && is_ascii_space((unsigned char)text[start])) {
     start++;
   }
-  while (end > start && isspace((unsigned char)text[end - 1])) {
+  while (end > start && is_ascii_space((unsigned char)text[end - 1])) {
     end--;
   }
   *startOut = start;

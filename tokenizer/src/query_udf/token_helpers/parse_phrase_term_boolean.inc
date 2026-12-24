@@ -83,7 +83,7 @@ static int parse_phrase_term_boolean_phrase_clause(
   if (idx < end && query[idx] == '~') {
     idx++;
     int slopStart = idx;
-    while (idx < end && isdigit((unsigned char)query[idx])) {
+    while (idx < end && is_ascii_digit((unsigned char)query[idx])) {
       idx++;
     }
     if (idx <= slopStart) {
@@ -132,7 +132,7 @@ static int parse_phrase_term_boolean_term_clause(
   }
 
   int tokenStart = idx;
-  while (idx < end && !isspace((unsigned char)query[idx])) {
+  while (idx < end && !is_ascii_space((unsigned char)query[idx])) {
     idx++;
   }
   int tokenEnd = idx;
@@ -225,7 +225,7 @@ static void udf_sqlite_tokenizer_ar_parse_phrase_term_boolean_json(sqlite3_conte
   }
 
   int leftSpacing = 0;
-  while (idx < end && isspace((unsigned char)query[idx])) {
+  while (idx < end && is_ascii_space((unsigned char)query[idx])) {
     idx++;
     leftSpacing++;
   }
@@ -235,7 +235,7 @@ static void udf_sqlite_tokenizer_ar_parse_phrase_term_boolean_json(sqlite3_conte
   }
 
   int opStart = idx;
-  while (idx < end && !isspace((unsigned char)query[idx])) {
+  while (idx < end && !is_ascii_space((unsigned char)query[idx])) {
     idx++;
   }
   int nOp = idx - opStart;
@@ -250,7 +250,7 @@ static void udf_sqlite_tokenizer_ar_parse_phrase_term_boolean_json(sqlite3_conte
   }
 
   int rightSpacing = 0;
-  while (idx < end && isspace((unsigned char)query[idx])) {
+  while (idx < end && is_ascii_space((unsigned char)query[idx])) {
     idx++;
     rightSpacing++;
   }
@@ -276,7 +276,7 @@ static void udf_sqlite_tokenizer_ar_parse_phrase_term_boolean_json(sqlite3_conte
     return;
   }
 
-  while (idx < end && isspace((unsigned char)query[idx])) {
+  while (idx < end && is_ascii_space((unsigned char)query[idx])) {
     idx++;
   }
   if (idx != end) {

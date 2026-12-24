@@ -43,6 +43,23 @@ typedef struct AnalyzeTermsBuffer {
   int rc;
 } AnalyzeTermsBuffer;
 
+/* <ctype.h> follows the locale: on macOS isspace(0xA0) is true under UTF-8, which cuts characters such as U+0660 in half. */
+static int is_ascii_space(int c) {
+  return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
+static int is_ascii_digit(int c) {
+  return c >= '0' && c <= '9';
+}
+
+static int is_ascii_alpha(int c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+static int to_ascii_upper(int c) {
+  return c >= 'a' && c <= 'z' ? c - 32 : c;
+}
+
 typedef struct NormalizeOptions {
   int ignoreDiacritics;
   int ignoreHamzaForms;
@@ -50,6 +67,7 @@ typedef struct NormalizeOptions {
   int ignoreDigitForms;
   int lowercase;
   int keepWildcards;
+  int indexForms; /* fold only what the default tokenizer folds, to compare with indexed terms */
   int collapseSeparators; /* any run of non-word characters becomes one space */
 } NormalizeOptions;
 

@@ -16,13 +16,13 @@ static int parse_query_ast_is_dangling_field_scope(const char *query, int nQuery
   int s = start;
   if (query[s] == '+' || query[s] == '-') {
     s++;
-    while (s < end && isspace((unsigned char)query[s])) {
+    while (s < end && is_ascii_space((unsigned char)query[s])) {
       s++;
     }
   }
-  if ((end - s) >= 3 && token_equals_ascii_ci(query + s, 3, "NOT") && (s + 3 == end || isspace((unsigned char)query[s + 3]))) {
+  if ((end - s) >= 3 && token_equals_ascii_ci(query + s, 3, "NOT") && (s + 3 == end || is_ascii_space((unsigned char)query[s + 3]))) {
     s += 3;
-    while (s < end && isspace((unsigned char)query[s])) {
+    while (s < end && is_ascii_space((unsigned char)query[s])) {
       s++;
     }
   }
@@ -76,15 +76,15 @@ static int parse_query_ast_is_dangling_boolean_operator(const char *query, int n
   }
 
   int firstEnd = start;
-  while (firstEnd < end && !isspace((unsigned char)query[firstEnd])) {
+  while (firstEnd < end && !is_ascii_space((unsigned char)query[firstEnd])) {
     firstEnd++;
   }
   int lastStart = end - 1;
-  while (lastStart >= start && isspace((unsigned char)query[lastStart])) {
+  while (lastStart >= start && is_ascii_space((unsigned char)query[lastStart])) {
     lastStart--;
   }
   int lastEnd = lastStart + 1;
-  while (lastStart >= start && !isspace((unsigned char)query[lastStart])) {
+  while (lastStart >= start && !is_ascii_space((unsigned char)query[lastStart])) {
     lastStart--;
   }
   lastStart++;

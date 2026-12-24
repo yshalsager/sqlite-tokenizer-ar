@@ -19,7 +19,7 @@ static int parse_fuzzy_token_span(const char *token, int nToken, const char **ba
   int nRawEdits = nToken - (splitAt + 1);
   if (nRawEdits > 0) {
     for (int i = 0; i < nRawEdits; i++) {
-      if (!isdigit((unsigned char)rawEdits[i])) {
+      if (!is_ascii_digit((unsigned char)rawEdits[i])) {
         return 0;
       }
     }

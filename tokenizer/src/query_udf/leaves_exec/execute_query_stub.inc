@@ -52,14 +52,14 @@ static int execute_query_contains_true_option(const char *json, int nJson, const
       continue;
     }
     int j = i + nNeedle;
-    while (j < nJson && isspace((unsigned char)json[j])) {
+    while (j < nJson && is_ascii_space((unsigned char)json[j])) {
       j++;
     }
     if (j >= nJson || json[j] != ':') {
       continue;
     }
     j++;
-    while (j < nJson && isspace((unsigned char)json[j])) {
+    while (j < nJson && is_ascii_space((unsigned char)json[j])) {
       j++;
     }
     if (j + 4 <= nJson && memcmp(json + j, "true", 4) == 0) {
@@ -81,13 +81,13 @@ static int execute_query_is_dangling_field_scope(const char *query, int nQuery) 
   int s = start;
   if (query[s] == '+' || query[s] == '-') {
     s++;
-    while (s < end && isspace((unsigned char)query[s])) {
+    while (s < end && is_ascii_space((unsigned char)query[s])) {
       s++;
     }
   }
-  if ((end - s) >= 3 && token_equals_ascii_ci(query + s, 3, "NOT") && (s + 3 == end || isspace((unsigned char)query[s + 3]))) {
+  if ((end - s) >= 3 && token_equals_ascii_ci(query + s, 3, "NOT") && (s + 3 == end || is_ascii_space((unsigned char)query[s + 3]))) {
     s += 3;
-    while (s < end && isspace((unsigned char)query[s])) {
+    while (s < end && is_ascii_space((unsigned char)query[s])) {
       s++;
     }
   }
@@ -141,15 +141,15 @@ static int execute_query_is_dangling_boolean_operator(const char *query, int nQu
   }
 
   int firstEnd = start;
-  while (firstEnd < end && !isspace((unsigned char)query[firstEnd])) {
+  while (firstEnd < end && !is_ascii_space((unsigned char)query[firstEnd])) {
     firstEnd++;
   }
   int lastStart = end - 1;
-  while (lastStart >= start && isspace((unsigned char)query[lastStart])) {
+  while (lastStart >= start && is_ascii_space((unsigned char)query[lastStart])) {
     lastStart--;
   }
   int lastEnd = lastStart + 1;
-  while (lastStart >= start && !isspace((unsigned char)query[lastStart])) {
+  while (lastStart >= start && !is_ascii_space((unsigned char)query[lastStart])) {
     lastStart--;
   }
   lastStart++;
@@ -689,38 +689,30 @@ static int execute_query_analyze_single_term(const char *raw, int nRaw, char **t
   return SQLITE_OK;
 }
 
-static int execute_query_append_match_term(char **json, int *jsonLen, int *jsonCap, const char *token, int nToken) {
+static int execute_query_append_quoted(
+    char **json, int *jsonLen, int *jsonCap, const char *lead, const char *text, int nText) {
   int rc = json_builder_append_char(json, jsonLen, jsonCap, '"');
-  for (int i = 0; rc == SQLITE_OK && i < nToken; i++) {
-    char ch = token[i];
-    if (ch == '"') {
-      rc = json_builder_append_bytes(json, jsonLen, jsonCap, "\"\"", 2);
-    } else {
-      rc = json_builder_append_char(json, jsonLen, jsonCap, ch);
+  if (rc == SQLITE_OK) {
+    rc = json_builder_append_bytes(json, jsonLen, jsonCap, lead, (int)strlen(lead));
+  }
+  for (int i = 0; rc == SQLITE_OK && i < nText; i++) {
+    if (text[i] == '"') {
+      rc = json_builder_append_char(json, jsonLen, jsonCap, '"');
+    }
+    if (rc == SQLITE_OK) {
+      rc = json_builder_append_char(json, jsonLen, jsonCap, text[i]);
     }
   }
-  if (rc == SQLITE_OK) {
-    rc = json_builder_append_char(json, jsonLen, jsonCap, '"');
-  }
-  return rc;
+  return rc == SQLITE_OK ? json_builder_append_char(json, jsonLen, jsonCap, '"') : rc;
+}
+
+/* A leading space keeps text that happens to start with the analyzed prefix from being taken verbatim. */
+static int execute_query_append_match_term(char **json, int *jsonLen, int *jsonCap, const char *token, int nToken) {
+  int looksAnalyzed = nToken >= ANALYZED_QUERY_PREFIX_LEN && memcmp(token, ANALYZED_QUERY_PREFIX, ANALYZED_QUERY_PREFIX_LEN) == 0;
+  return execute_query_append_quoted(json, jsonLen, jsonCap, looksAnalyzed ? " " : "", token, nToken);
 }
 
 static const ArabicTokenizer kDefaultTokenizer = {0};
-
-static int execute_query_append_guarded_term(char **json, int *jsonLen, int *jsonCap, const char *terms, int nTerms) {
-  char *guarded = NULL;
-  int nGuarded = 0;
-  int guardedCap = 0;
-  int rc = json_builder_append_bytes(&guarded, &nGuarded, &guardedCap, ANALYZED_QUERY_PREFIX, ANALYZED_QUERY_PREFIX_LEN);
-  if (rc == SQLITE_OK) {
-    rc = json_builder_append_bytes(&guarded, &nGuarded, &guardedCap, terms, nTerms);
-  }
-  if (rc == SQLITE_OK) {
-    rc = execute_query_append_match_term(json, jsonLen, jsonCap, guarded, nGuarded);
-  }
-  sqlite3_free(guarded);
-  return rc;
-}
 
 /* Appends space-separated analyzed terms as one quoted MATCH string, guarding terms a second analysis would change. */
 static int execute_query_append_analyzed_terms(
@@ -743,7 +735,7 @@ static int execute_query_append_analyzed_terms(
   if (stable && pos == nTerms) {
     return execute_query_append_match_term(json, jsonLen, jsonCap, terms, nTerms);
   }
-  return execute_query_append_guarded_term(json, jsonLen, jsonCap, terms, nTerms);
+  return execute_query_append_quoted(json, jsonLen, jsonCap, ANALYZED_QUERY_PREFIX, terms, nTerms);
 }
 
 /* Prefixes go through the analyzer as FTS5 always did, unless it would discard them. */
@@ -758,7 +750,7 @@ static int execute_query_append_prefix_term(
     return rc;
   }
   rc = count > 0 ? execute_query_append_match_term(json, jsonLen, jsonCap, prefix, nPrefix)
-                 : execute_query_append_guarded_term(json, jsonLen, jsonCap, prefix, nPrefix);
+                 : execute_query_append_quoted(json, jsonLen, jsonCap, ANALYZED_QUERY_PREFIX, prefix, nPrefix);
   return rc == SQLITE_OK ? json_builder_append_char(json, jsonLen, jsonCap, '*') : rc;
 }
 
@@ -1140,6 +1132,16 @@ static int execute_query_expand_wildcard_terms(
   return SQLITE_OK;
 }
 
+static const NormalizeOptions kIndexPatternOptions = {
+    .ignoreDiacritics = 1,
+    .ignoreHamzaForms = 1,
+    .ignoreLetterForms = 1,
+    .ignoreDigitForms = 1,
+    .lowercase = 1,
+    .keepWildcards = 1,
+    .indexForms = 1,
+};
+
 static int execute_query_expand_fuzzy_terms(
     sqlite3 *db,
     int fieldKind,
@@ -1156,7 +1158,16 @@ static int execute_query_expand_fuzzy_terms(
   if (rc != SQLITE_OK) {
     return rc;
   }
-  if (analyzedCount <= 0 || normalizedBase == NULL || nNormalizedBase <= 0) {
+  if (analyzedCount != 1) {
+    /* A stopword can still be close to indexed terms. */
+    sqlite3_free(normalizedBase);
+    normalizedBase = NULL;
+    rc = normalize_text_with_options(base, nBase, &kIndexPatternOptions, &normalizedBase, &nNormalizedBase);
+    if (rc != SQLITE_OK) {
+      return rc;
+    }
+  }
+  if (nNormalizedBase <= 0) {
     sqlite3_free(normalizedBase);
     *termsOut = NULL;
     *termCountOut = 0;
@@ -1297,17 +1308,9 @@ static int is_word_text(const char *text, int nText) {
 
 static int execute_query_build_wildcard_compiled(
     sqlite3 *db, int fieldKind, const char *pattern, int nPattern, char **compiledOut, int *nCompiledOut) {
-  NormalizeOptions options = {
-      .ignoreDiacritics = 1,
-      .ignoreHamzaForms = 1,
-      .ignoreLetterForms = 1,
-      .ignoreDigitForms = 1,
-      .lowercase = 1,
-      .keepWildcards = 1,
-  };
   char *normalized = NULL;
   int nNormalized = 0;
-  int rc = normalize_text_with_options(pattern, nPattern, &options, &normalized, &nNormalized);
+  int rc = normalize_text_with_options(pattern, nPattern, &kIndexPatternOptions, &normalized, &nNormalized);
   if (rc != SQLITE_OK) {
     return rc;
   }
@@ -1861,16 +1864,15 @@ static int execute_query_build_phrase_compiled(
   if (implicitSlop < 0) {
     implicitSlop = 0;
   }
-  int effectiveSlop = explicitSlop + implicitSlop;
-  if (effectiveSlop < 0) {
-    effectiveSlop = 0;
+  if (explicitSlop < 0) {
+    explicitSlop = 0;
   }
 
   char *compiled = NULL;
   int nCompiled = 0;
   int compiledCap = 0;
   int rc = json_builder_append_char(&compiled, &nCompiled, &compiledCap, '(');
-  if (effectiveSlop <= 0) {
+  if (explicitSlop == 0 && implicitSlop == 0) {
     char *joined = NULL;
     int nJoined = 0;
     int joinedCap = 0;
@@ -1903,7 +1905,10 @@ static int execute_query_build_phrase_compiled(
       rc = json_builder_append_bytes(&compiled, &nCompiled, &compiledCap, ", ", 2);
     }
     if (rc == SQLITE_OK) {
-      rc = json_builder_append_int(&compiled, &nCompiled, &compiledCap, effectiveSlop);
+      /* FTS5 counts every token between the first and last term, including the phrase's own. */
+      int ownTokens = implicitSlop + termCount - 2;
+      int distance = explicitSlop > INT_MAX - ownTokens ? INT_MAX : explicitSlop + ownTokens;
+      rc = json_builder_append_int(&compiled, &nCompiled, &compiledCap, distance);
     }
     if (rc == SQLITE_OK) {
       rc = json_builder_append_char(&compiled, &nCompiled, &compiledCap, ')');
@@ -2182,40 +2187,6 @@ static int execute_query_count_phrase_frequency(
   return rc;
 }
 
-/*
- * The index numbers tokens without the gaps stopwords leave, so only a gapless exact phrase can be matched there.
- * Other phrases use it to find rows holding every term, and positions are checked against the text.
- */
-static int execute_query_build_phrase_candidates(
-    const ExecutePhraseTerm *terms, int termCount, int slop, char **matchOut, int *nMatchOut) {
-  int contiguous = slop <= 0;
-  for (int i = 1; i < termCount; i++) {
-    contiguous &= terms[i].relPosition == terms[i - 1].relPosition + 1;
-  }
-  if (contiguous) {
-    return execute_query_build_phrase_compiled(&kDefaultTokenizer, terms, termCount, 0, matchOut, nMatchOut);
-  }
-  char *match = NULL;
-  int nMatch = 0;
-  int matchCap = 0;
-  int rc = SQLITE_OK;
-  for (int i = 0; rc == SQLITE_OK && i < termCount; i++) {
-    if (i > 0) {
-      rc = json_builder_append_bytes(&match, &nMatch, &matchCap, " AND ", 5);
-    }
-    if (rc == SQLITE_OK) {
-      rc = execute_query_append_analyzed_terms(&kDefaultTokenizer, &match, &nMatch, &matchCap, terms[i].term, terms[i].nTerm);
-    }
-  }
-  if (rc != SQLITE_OK) {
-    sqlite3_free(match);
-    return rc;
-  }
-  *matchOut = match;
-  *nMatchOut = nMatch;
-  return SQLITE_OK;
-}
-
 static int execute_query_collect_phrase_hits(
     sqlite3 *db,
     int fieldKind,
@@ -2289,7 +2260,9 @@ static int execute_query_collect_phrase_hits(
   if (rc == SQLITE_OK) {
     char *candidateMatch = NULL;
     int nCandidateMatch = 0;
-    rc = execute_query_build_phrase_candidates(phraseTerms, phraseTermCount, phraseSlop, &candidateMatch, &nCandidateMatch);
+    /* The index has no gaps where stopwords were, so this only narrows the rows; positions are checked against the text. */
+    rc = execute_query_build_phrase_compiled(
+        &kDefaultTokenizer, phraseTerms, phraseTermCount, phraseSlop, &candidateMatch, &nCandidateMatch);
     if (rc == SQLITE_OK) {
       rc = sqlite3_bind_text(candidateStmt, 1, candidateMatch, nCandidateMatch, sqlite3_free);
     }
@@ -2710,7 +2683,7 @@ static int execute_query_parse_phrase_boolean_boosts(
   }
 
   int spacing = 0;
-  while (idx < end && isspace((unsigned char)query[idx])) {
+  while (idx < end && is_ascii_space((unsigned char)query[idx])) {
     idx++;
     spacing++;
   }
@@ -2719,7 +2692,7 @@ static int execute_query_parse_phrase_boolean_boosts(
   }
 
   int opStart = idx;
-  while (idx < end && !isspace((unsigned char)query[idx])) {
+  while (idx < end && !is_ascii_space((unsigned char)query[idx])) {
     idx++;
   }
   int nOp = idx - opStart;
@@ -2733,7 +2706,7 @@ static int execute_query_parse_phrase_boolean_boosts(
   }
 
   spacing = 0;
-  while (idx < end && isspace((unsigned char)query[idx])) {
+  while (idx < end && is_ascii_space((unsigned char)query[idx])) {
     idx++;
     spacing++;
   }
@@ -2757,7 +2730,7 @@ static int execute_query_parse_phrase_boolean_boosts(
     return 0;
   }
 
-  while (idx < end && isspace((unsigned char)query[idx])) {
+  while (idx < end && is_ascii_space((unsigned char)query[idx])) {
     idx++;
   }
   if (idx != end || (left.kind == 1 && right.kind == 1)) {
@@ -3930,7 +3903,7 @@ static void udf_sqlite_tokenizer_ar_execute_query_json(sqlite3_context *context,
       ParsedPhraseTermBooleanClause parsedSinglePhrase;
       int parsedNext = 0;
       if (parse_phrase_term_boolean_phrase_clause(query, queryStart, queryEnd, &parsedSinglePhrase, &parsedNext)) {
-        while (parsedNext < queryEnd && isspace((unsigned char)query[parsedNext])) {
+        while (parsedNext < queryEnd && is_ascii_space((unsigned char)query[parsedNext])) {
           parsedNext++;
         }
         if (parsedNext == queryEnd) {

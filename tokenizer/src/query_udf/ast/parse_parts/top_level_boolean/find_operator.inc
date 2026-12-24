@@ -37,11 +37,11 @@ static int find_simple_top_level_operator(const char *text, int start, int end, 
       idx++;
       continue;
     }
-    if (!isalpha((unsigned char)ch)) {
+    if (!is_ascii_alpha((unsigned char)ch)) {
       idx++;
       continue;
     }
-    int atWordStart = (idx == start) || isspace((unsigned char)text[idx - 1]);
+    int atWordStart = (idx == start) || is_ascii_space((unsigned char)text[idx - 1]);
     if (!atWordStart) {
       idx++;
       continue;
@@ -64,7 +64,7 @@ static int find_simple_top_level_operator(const char *text, int start, int end, 
       continue;
     }
 
-    int atWordEnd = (idx + localLen == end) || isspace((unsigned char)text[idx + localLen]);
+    int atWordEnd = (idx + localLen == end) || is_ascii_space((unsigned char)text[idx + localLen]);
     if (!atWordEnd) {
       idx++;
       continue;

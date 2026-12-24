@@ -63,7 +63,7 @@ static int parse_field_group_optional_boost(
   }
 
   int idx = afterCloseIdx;
-  while (idx < spanEnd && isspace((unsigned char)query[idx])) {
+  while (idx < spanEnd && is_ascii_space((unsigned char)query[idx])) {
     idx++;
   }
 
@@ -76,14 +76,14 @@ static int parse_field_group_optional_boost(
     }
     idx++;
     int boostStart = idx;
-    while (idx < spanEnd && (isdigit((unsigned char)query[idx]) || query[idx] == '.')) {
+    while (idx < spanEnd && (is_ascii_digit((unsigned char)query[idx]) || query[idx] == '.')) {
       idx++;
     }
     int boostEnd = idx;
     if (idx <= boostStart) {
       return 0;
     }
-    while (idx < spanEnd && isspace((unsigned char)query[idx])) {
+    while (idx < spanEnd && is_ascii_space((unsigned char)query[idx])) {
       idx++;
     }
     if (idx != spanEnd) {

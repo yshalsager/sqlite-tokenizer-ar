@@ -27,7 +27,7 @@ static int find_first_top_level_operand_end(const char *text, int start, int end
         idx++;
         continue;
       }
-      if (depth == 0 && isspace((unsigned char)ch)) {
+      if (depth == 0 && is_ascii_space((unsigned char)ch)) {
         break;
       }
     }
@@ -49,9 +49,9 @@ enum { OPERAND_REQUIRED = 1, OPERAND_OPTIONAL = 2, OPERAND_EXCLUDED = 4 };
  * Reads the next whitespace-separated operand. `outBody` skips a leading `-`, which `outRole` already records.
  * Repeated signs count once, and any `-` among them excludes.
  */
-static int next_signed_operand(const char *text, int end, int *pos, int *outRole, int *outStart, int *outBody, int *outEnd) {
+static int next_signed_operand(const char *text, int end, int *pos, int *outRole, int *outBody, int *outEnd) {
   int start = *pos;
-  while (start < end && isspace((unsigned char)text[start])) {
+  while (start < end && is_ascii_space((unsigned char)text[start])) {
     start++;
   }
   if (start >= end) {
@@ -62,14 +62,13 @@ static int next_signed_operand(const char *text, int end, int *pos, int *outRole
   while (body < end && (text[body] == '+' || text[body] == '-')) {
     *outRole = text[body] == '-' || *outRole == OPERAND_EXCLUDED ? OPERAND_EXCLUDED : OPERAND_REQUIRED;
     start = body++;
-    while (body < end && isspace((unsigned char)text[body])) {
+    while (body < end && is_ascii_space((unsigned char)text[body])) {
       body++;
     }
   }
   if (!find_first_top_level_operand_end(text, body, end, outEnd)) {
     return -1;
   }
-  *outStart = start;
   *outBody = *outRole == OPERAND_EXCLUDED ? body : start;
   *pos = *outEnd;
   return 1;
@@ -80,12 +79,11 @@ static int gather_signed_operands(
     const char *text, int start, int end, int roles, int skip, int take, const char *occur, ParsedSimpleAstClause *out) {
   int pos = start;
   int role = 0;
-  int operandStart = 0;
   int body = 0;
   int operandEnd = 0;
   int count = 0;
   int length = 0;
-  while (count < take && next_signed_operand(text, end, &pos, &role, &operandStart, &body, &operandEnd) == 1) {
+  while (count < take && next_signed_operand(text, end, &pos, &role, &body, &operandEnd) == 1) {
     if ((role & roles) == 0 || skip-- > 0) {
       continue;
     }
@@ -127,14 +125,13 @@ static int gather_signed_operands(
 static int parse_signed_operands(const char *text, int start, int end, ParsedSimpleAstClause *left, ParsedSimpleAstClause *right) {
   int pos = start;
   int role = 0;
-  int operandStart = 0;
   int body = 0;
   int operandEnd = 0;
   int required = 0;
   int optional = 0;
   int excluded = 0;
   int rc;
-  while ((rc = next_signed_operand(text, end, &pos, &role, &operandStart, &body, &operandEnd)) == 1) {
+  while ((rc = next_signed_operand(text, end, &pos, &role, &body, &operandEnd)) == 1) {
     required += role == OPERAND_REQUIRED;
     optional += role == OPERAND_OPTIONAL;
     excluded += role == OPERAND_EXCLUDED;
@@ -218,7 +215,7 @@ static int parse_simple_query_ast_clauses(
     }
 
     int restStart = firstEnd;
-    while (restStart < end && isspace((unsigned char)query[restStart])) {
+    while (restStart < end && is_ascii_space((unsigned char)query[restStart])) {
       restStart++;
     }
     if (restStart >= end) {
@@ -266,7 +263,7 @@ static int parse_simple_query_ast_clauses(
   }
   if (!parse_simple_operand_clause(query, opEnd, end, right)) {
     int restStart = opEnd;
-    while (restStart < end && isspace((unsigned char)query[restStart])) {
+    while (restStart < end && is_ascii_space((unsigned char)query[restStart])) {
       restStart++;
     }
     int nRest = end - restStart;

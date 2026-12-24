@@ -6,7 +6,7 @@ static int token_equals_ascii_ci(const char *token, int nToken, const char *lite
   for (int i = 0; i < nToken; i++) {
     unsigned char left = (unsigned char)token[i];
     unsigned char right = (unsigned char)literal[i];
-    if ((unsigned char)toupper(left) != (unsigned char)toupper(right)) {
+    if ((unsigned char)to_ascii_upper(left) != (unsigned char)to_ascii_upper(right)) {
       return 0;
     }
   }
@@ -16,10 +16,10 @@ static int token_equals_ascii_ci(const char *token, int nToken, const char *lite
 static void trim_ascii_space_span(const char *text, int nText, int *start, int *end) {
   int s = 0;
   int e = nText;
-  while (s < e && isspace((unsigned char)text[s])) {
+  while (s < e && is_ascii_space((unsigned char)text[s])) {
     s++;
   }
-  while (e > s && isspace((unsigned char)text[e - 1])) {
+  while (e > s && is_ascii_space((unsigned char)text[e - 1])) {
     e--;
   }
   *start = s;
@@ -33,7 +33,7 @@ static int parse_nonnegative_int_span(const char *text, int nText, int maxValue,
   }
   int value = 0;
   for (int i = 0; i < nText; i++) {
-    if (!isdigit((unsigned char)text[i])) {
+    if (!is_ascii_digit((unsigned char)text[i])) {
       return 0;
     }
     int digit = text[i] - '0';
@@ -53,7 +53,7 @@ static int parse_nonnegative_int_span_clamped(const char *text, int nText, int m
   int value = 0;
   int saturated = 0;
   for (int i = 0; i < nText; i++) {
-    if (!isdigit((unsigned char)text[i])) {
+    if (!is_ascii_digit((unsigned char)text[i])) {
       return 0;
     }
     if (saturated) {
@@ -80,7 +80,7 @@ static int is_boost_literal_shape(const char *text, int nText) {
     return 0;
   }
   int idx = 0;
-  while (idx < nText && isdigit((unsigned char)text[idx])) {
+  while (idx < nText && is_ascii_digit((unsigned char)text[idx])) {
     idx++;
   }
   if (idx == 0) {
@@ -89,7 +89,7 @@ static int is_boost_literal_shape(const char *text, int nText) {
   if (idx < nText && text[idx] == '.') {
     idx++;
     int fracStart = idx;
-    while (idx < nText && isdigit((unsigned char)text[idx])) {
+    while (idx < nText && is_ascii_digit((unsigned char)text[idx])) {
       idx++;
     }
     if (idx == fracStart) {
@@ -104,7 +104,7 @@ static int is_query_boost_boundary(const char *text, int idx, int end) {
     return 1;
   }
   unsigned char ch = (unsigned char)text[idx];
-  return isspace(ch) || ch == ')';
+  return is_ascii_space(ch) || ch == ')';
 }
 
 static int parse_boost_literal_double_span(const char *text, int nText, double *outValue) {
@@ -172,7 +172,7 @@ static int json_builder_append_boost_literal(
     return SQLITE_ERROR;
   }
   int intEnd = 0;
-  while (intEnd < nText && isdigit((unsigned char)text[intEnd])) {
+  while (intEnd < nText && is_ascii_digit((unsigned char)text[intEnd])) {
     intEnd++;
   }
   int firstDigit = 0;
@@ -190,7 +190,7 @@ static int split_ascii_space_tokens(const char *text, int nText, const char **st
   int count = 0;
   int idx = 0;
   while (idx < nText) {
-    while (idx < nText && isspace((unsigned char)text[idx])) {
+    while (idx < nText && is_ascii_space((unsigned char)text[idx])) {
       idx++;
     }
     if (idx >= nText) {
@@ -200,7 +200,7 @@ static int split_ascii_space_tokens(const char *text, int nText, const char **st
       return SQLITE_TOOBIG;
     }
     int start = idx;
-    while (idx < nText && !isspace((unsigned char)text[idx])) {
+    while (idx < nText && !is_ascii_space((unsigned char)text[idx])) {
       idx++;
     }
     starts[count] = text + start;

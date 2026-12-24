@@ -338,7 +338,7 @@ static int decode_text_to_codepoints(const char *input, int nInput, uint32_t **o
 }
 
 static int is_snippet_boundary_codepoint(uint32_t cp) {
-  if (cp <= 0x7F && isspace((int)cp)) {
+  if (cp <= 0x7F && is_ascii_space((int)cp)) {
     return 1;
   }
   if (cp <= 0x7F && strchr("`~!@#$%^&*()-_=+[{]}\\|;:'\",<.>/?", (int)cp) != NULL) {
@@ -779,7 +779,7 @@ static void json_string_array_free(JsonStringArray *array) {
 }
 
 static int json_skip_ws(const char *json, int nJson, int pos) {
-  while (pos < nJson && isspace((unsigned char)json[pos])) {
+  while (pos < nJson && is_ascii_space((unsigned char)json[pos])) {
     pos++;
   }
   return pos;

@@ -1,5 +1,5 @@
 static int is_rank_leaf_term_char(unsigned char ch) {
-  if (isspace((int)ch)) {
+  if (is_ascii_space((int)ch)) {
     return 0;
   }
   if (ch == '"' || ch == '(' || ch == ')' || ch == ':' || ch == '+' || ch == '-') {
@@ -41,7 +41,7 @@ static int validate_rank_leaf_phrase_span(const char *text, int start, int endEx
   if (idx < endExclusive && text[idx] == '~') {
     idx++;
     int slopStart = idx;
-    while (idx < endExclusive && isdigit((unsigned char)text[idx])) {
+    while (idx < endExclusive && is_ascii_digit((unsigned char)text[idx])) {
       idx++;
     }
     if (idx <= slopStart) {

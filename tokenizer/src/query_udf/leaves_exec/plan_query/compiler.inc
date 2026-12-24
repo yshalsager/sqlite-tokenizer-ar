@@ -7,6 +7,7 @@ static int plan_query_normalize_pattern(
       .ignoreDigitForms = plan->options.ignoreDigitForms,
       .lowercase = 1,
       .keepWildcards = 1,
+      .indexForms = !plan->tokenizer->extendedNormalization,
   };
   return normalize_text_with_options(text, nText, &options, normalizedOut, nNormalizedOut);
 }
@@ -204,7 +205,7 @@ static int plan_query_compile_token(
         starCount++;
       } else if (normalized[i] == '?') {
         questionCount++;
-      } else if (!isspace((unsigned char)normalized[i])) {
+      } else if (!is_ascii_space((unsigned char)normalized[i])) {
         literalCount++;
       }
     }

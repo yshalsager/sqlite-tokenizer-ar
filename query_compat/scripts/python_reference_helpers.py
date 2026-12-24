@@ -51,6 +51,10 @@ from sqlite_query_compat import (
 
 
 ANALYZED_QUERY_PREFIX = '\ue001'
+# normalize() folds these, but the default tokenizer keeps them in the index.
+INDEXED_VARIANT_RE = re.compile(
+    '([\u00ad\u0610-\u061a\u061c\u0653-\u065f\u0670\u0671\u06a9\u06cc\u06d6-\u06ed\u08d3-\u08ff\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufb50-\ufdff\ufe70-\ufeff]+)'
+)
 
 
 def to_float32_reference(value: float) -> float:
@@ -145,7 +149,10 @@ def analyze_phrase_terms_with_positions_reference(conn: sqlite3.Connection, phra
 
 def normalize_query_text_reference(conn: sqlite3.Connection, value: str, options: SearchOptions) -> str:
     relaxed = SearchOptions(ignore_diacritics=True, ignore_hamza_forms=True, ignore_letter_forms=True, ignore_digit_forms=True)
-    return normalize_text_with_udf(conn, value, relaxed, lowercase=False, keep_wildcards=False, trim=True)
+    return ''.join(
+        part if INDEXED_VARIANT_RE.fullmatch(part) else normalize_text_with_udf(conn, part, relaxed, lowercase=False, keep_wildcards=False, trim=False)
+        for part in INDEXED_VARIANT_RE.split(value)
+    ).strip()
 
 
 def normalize_text_for_strict_reference(conn: sqlite3.Connection, value: str, options: SearchOptions) -> str:
@@ -422,7 +429,7 @@ def extract_boosted_phrase_expressions_for_field_reference(
         if effective_slop <= 0:
             out.append((quote_analyzed_terms_reference(conn, terms), boost))
             continue
-        out.append((f"NEAR({' '.join(quote_analyzed_terms_reference(conn, [term]) for term in terms)}, {effective_slop})", boost))
+        out.append((f"NEAR({' '.join(quote_analyzed_terms_reference(conn, [term]) for term in terms)}, {effective_slop + len(terms) - 2})", boost))
     for inner_query in scoped_inners:
         out.extend(extract_boosted_phrase_expressions_for_field_reference(conn, inner_query, runtime_field))
     return out
@@ -798,7 +805,7 @@ def build_execution_plan_reference(
             effective_slop = max(0, int(explicit_slop)) + implicit_slop
             if effective_slop <= 0:
                 return quote_analyzed_terms_reference(conn, terms)
-            return f"NEAR({' '.join(quote_analyzed_terms_reference(conn, [term]) for term in terms)}, {effective_slop})"
+            return f"NEAR({' '.join(quote_analyzed_terms_reference(conn, [term]) for term in terms)}, {effective_slop + len(terms) - 2})"
 
         if kind == 'phrase':
             return compile_phrase_operand(value, 0)
