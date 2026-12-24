@@ -2361,6 +2361,42 @@ static void execute_query_free_boolean_clause(ExecuteBooleanClause *clause) {
   memset(clause, 0, sizeof(*clause));
 }
 
+typedef struct ExecutePhraseClauseView {
+  const char *text;
+  int nText;
+  int slop;
+  int scopeFieldKind;
+} ExecutePhraseClauseView;
+
+static int execute_query_decode_phrase_clause(const ParsedSimpleAstClause *clause, ExecutePhraseClauseView *view) {
+  memset(view, 0, sizeof(*view));
+  int hasScope = token_equals_ascii_ci(clause->kind, clause->nKind, "field_phrase") ||
+                 token_equals_ascii_ci(clause->kind, clause->nKind, "field_phrase_slop");
+  int hasSlop = token_equals_ascii_ci(clause->kind, clause->nKind, "phrase_slop") ||
+                token_equals_ascii_ci(clause->kind, clause->nKind, "field_phrase_slop");
+  view->text = clause->value;
+  view->nText = clause->nValue;
+  if (hasScope) {
+    const char *scope = NULL;
+    int nScope = 0;
+    parse_boosted_token_clause_scope(clause->value, clause->nValue, &scope, &nScope, &view->text, &view->nText);
+    view->scopeFieldKind = scope == NULL ? 0 : execute_query_field_kind(scope, nScope);
+    if (view->scopeFieldKind == 0 || view->text == NULL || view->nText <= 0) {
+      return 0;
+    }
+  }
+  if (hasSlop) {
+    int splitAt = find_unescaped_char_span(view->text, 0, view->nText, '\t');
+    if (splitAt < 0 || splitAt + 1 >= view->nText ||
+        !parse_nonnegative_int_span(view->text, splitAt, INT_MAX, &view->slop)) {
+      return 0;
+    }
+    view->text += splitAt + 1;
+    view->nText -= splitAt + 1;
+  }
+  return 1;
+}
+
 static int execute_query_parse_boolean_clause(const ParsedSimpleAstClause *clause, ExecuteBooleanClause *out) {
   memset(out, 0, sizeof(*out));
   out->boost = 1.0f;
@@ -2377,54 +2413,18 @@ static int execute_query_parse_boolean_clause(const ParsedSimpleAstClause *claus
       token_equals_ascii_ci(clause->kind, clause->nKind, "phrase_slop") ||
       token_equals_ascii_ci(clause->kind, clause->nKind, "field_phrase") ||
       token_equals_ascii_ci(clause->kind, clause->nKind, "field_phrase_slop")) {
-    int hasScope = token_equals_ascii_ci(clause->kind, clause->nKind, "field_phrase") ||
-                   token_equals_ascii_ci(clause->kind, clause->nKind, "field_phrase_slop");
-    int hasSlop = token_equals_ascii_ci(clause->kind, clause->nKind, "phrase_slop") ||
-                  token_equals_ascii_ci(clause->kind, clause->nKind, "field_phrase_slop");
-
-    const char *phrasePayload = clause->value;
-    int nPhrasePayload = clause->nValue;
-    int scopeFieldKind = 0;
-    if (hasScope) {
-      const char *scope = NULL;
-      int nScope = 0;
-      const char *scopedRaw = NULL;
-      int nScopedRaw = 0;
-      parse_boosted_token_clause_scope(clause->value, clause->nValue, &scope, &nScope, &scopedRaw, &nScopedRaw);
-      if (scope == NULL || scopedRaw == NULL || nScopedRaw <= 0) {
-        return 1;
-      }
-      scopeFieldKind = execute_query_field_kind(scope, nScope);
-      if (scopeFieldKind == 0) {
-        return 1;
-      }
-      phrasePayload = scopedRaw;
-      nPhrasePayload = nScopedRaw;
+    ExecutePhraseClauseView view;
+    if (!execute_query_decode_phrase_clause(clause, &view)) {
+      return 1;
     }
-
-    const char *phraseText = phrasePayload;
-    int nPhraseText = nPhrasePayload;
-    int phraseSlop = 0;
-    if (hasSlop) {
-      int splitAt = find_unescaped_char_span(phrasePayload, 0, nPhrasePayload, '\t');
-      if (splitAt < 0 || splitAt + 1 >= nPhrasePayload) {
-        return 1;
-      }
-      int nSlop = splitAt;
-      if (!parse_nonnegative_int_span(phrasePayload, nSlop, INT_MAX, &phraseSlop)) {
-        return 1;
-      }
-      phraseText = phrasePayload + splitAt + 1;
-      nPhraseText = nPhrasePayload - (splitAt + 1);
-    }
-    int rc = execute_query_collect_phrase_terms(phraseText, nPhraseText, &out->phraseTerms, &out->phraseTermCount);
+    int rc = execute_query_collect_phrase_terms(view.text, view.nText, &out->phraseTerms, &out->phraseTermCount);
     if (rc != SQLITE_OK) {
       execute_query_free_boolean_clause(out);
       return 3;
     }
     out->isPhrase = 1;
-    out->scopeFieldKind = scopeFieldKind;
-    out->phraseSlop = phraseSlop;
+    out->scopeFieldKind = view.scopeFieldKind;
+    out->phraseSlop = view.slop;
     return 0;
   }
   return 1;
@@ -2740,42 +2740,6 @@ static void execute_query_unwrap_outer_parens(char *compiled, int *length) {
     memmove(compiled, compiled + 1, (size_t)*length);
     compiled[*length] = '\0';
   }
-}
-
-typedef struct ExecutePhraseClauseView {
-  const char *text;
-  int nText;
-  int slop;
-  int scopeFieldKind;
-} ExecutePhraseClauseView;
-
-static int execute_query_decode_phrase_clause(const ParsedSimpleAstClause *clause, ExecutePhraseClauseView *view) {
-  memset(view, 0, sizeof(*view));
-  int hasScope = token_equals_ascii_ci(clause->kind, clause->nKind, "field_phrase") ||
-                 token_equals_ascii_ci(clause->kind, clause->nKind, "field_phrase_slop");
-  int hasSlop = token_equals_ascii_ci(clause->kind, clause->nKind, "phrase_slop") ||
-                token_equals_ascii_ci(clause->kind, clause->nKind, "field_phrase_slop");
-  view->text = clause->value;
-  view->nText = clause->nValue;
-  if (hasScope) {
-    const char *scope = NULL;
-    int nScope = 0;
-    parse_boosted_token_clause_scope(clause->value, clause->nValue, &scope, &nScope, &view->text, &view->nText);
-    view->scopeFieldKind = scope == NULL ? 0 : execute_query_field_kind(scope, nScope);
-    if (view->scopeFieldKind == 0 || view->text == NULL || view->nText <= 0) {
-      return 0;
-    }
-  }
-  if (hasSlop) {
-    int splitAt = find_unescaped_char_span(view->text, 0, view->nText, '\t');
-    if (splitAt < 0 || splitAt + 1 >= view->nText ||
-        !parse_nonnegative_int_span(view->text, splitAt, INT_MAX, &view->slop)) {
-      return 0;
-    }
-    view->text += splitAt + 1;
-    view->nText -= splitAt + 1;
-  }
-  return 1;
 }
 
 typedef int (*ExecuteQueryCompileLeaf)(
@@ -3592,54 +3556,15 @@ static void udf_sqlite_tokenizer_ar_execute_query_json(sqlite3_context *context,
                token_equals_ascii_ci(clauseA.kind, clauseA.nKind, "phrase_slop") ||
                token_equals_ascii_ci(clauseA.kind, clauseA.nKind, "field_phrase") ||
                token_equals_ascii_ci(clauseA.kind, clauseA.nKind, "field_phrase_slop")) {
-      int hasScope = token_equals_ascii_ci(clauseA.kind, clauseA.nKind, "field_phrase") ||
-                     token_equals_ascii_ci(clauseA.kind, clauseA.nKind, "field_phrase_slop");
-      int hasSlop = token_equals_ascii_ci(clauseA.kind, clauseA.nKind, "phrase_slop") ||
-                    token_equals_ascii_ci(clauseA.kind, clauseA.nKind, "field_phrase_slop");
-
-      const char *phrasePayload = clauseA.value;
-      int nPhrasePayload = clauseA.nValue;
-      if (hasScope) {
-        const char *scope = NULL;
-        int nScope = 0;
-        const char *scopedRaw = NULL;
-        int nScopedRaw = 0;
-        parse_boosted_token_clause_scope(clauseA.value, clauseA.nValue, &scope, &nScope, &scopedRaw, &nScopedRaw);
-        if (scope == NULL || scopedRaw == NULL || nScopedRaw <= 0) {
-          sqlite3_result_error(
-              context, "C backend is not available: execute_query_json currently supports only basic phrase queries", -1);
-          return;
-        }
-        phraseScopeFieldKind = execute_query_field_kind(scope, nScope);
-        if (phraseScopeFieldKind == 0) {
-          sqlite3_result_error(
-              context, "C backend is not available: execute_query_json currently supports only page/title scoped phrases", -1);
-          return;
-        }
-        phrasePayload = scopedRaw;
-        nPhrasePayload = nScopedRaw;
+      ExecutePhraseClauseView view;
+      if (!execute_query_decode_phrase_clause(&clauseA, &view)) {
+        sqlite3_result_error(
+            context, "C backend is not available: execute_query_json currently supports only basic phrase queries", -1);
+        return;
       }
-
-      const char *phraseText = phrasePayload;
-      int nPhraseText = nPhrasePayload;
-      if (hasSlop) {
-        int splitAt = find_unescaped_char_span(phrasePayload, 0, nPhrasePayload, '\t');
-        if (splitAt < 0 || splitAt + 1 >= nPhrasePayload) {
-          sqlite3_result_error(
-              context, "C backend is not available: execute_query_json currently supports only basic phrase queries", -1);
-          return;
-        }
-        int nSlop = splitAt;
-        if (!parse_nonnegative_int_span(phrasePayload, nSlop, INT_MAX, &phraseSlop)) {
-          sqlite3_result_error(
-              context, "C backend is not available: execute_query_json currently supports only basic phrase queries", -1);
-          return;
-        }
-        phraseText = phrasePayload + splitAt + 1;
-        nPhraseText = nPhrasePayload - (splitAt + 1);
-      }
-
-      int rcPhrase = execute_query_collect_phrase_terms(phraseText, nPhraseText, &phraseTerms, &phraseTermCount);
+      phraseScopeFieldKind = view.scopeFieldKind;
+      phraseSlop = view.slop;
+      int rcPhrase = execute_query_collect_phrase_terms(view.text, view.nText, &phraseTerms, &phraseTermCount);
       if (rcPhrase != SQLITE_OK) {
         sqlite3_result_error_nomem(context);
         return;
