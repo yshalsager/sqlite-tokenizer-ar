@@ -592,19 +592,8 @@ static int execute_query_analyze_single_term(const char *raw, int nRaw, char **t
   }
   *tokenCountOut = terms.count;
   if (terms.count == 1) {
-    int copyCap = 0;
-    if (ar_checked_int_sum(terms.termLens[0], 1, &copyCap) != SQLITE_OK) {
-      analyze_terms_buffer_free(&terms);
-      return SQLITE_TOOBIG;
-    }
-    char *copy = sqlite3_malloc64((sqlite3_uint64)copyCap);
-    if (copy == NULL) {
-      analyze_terms_buffer_free(&terms);
-      return SQLITE_NOMEM;
-    }
-    memcpy(copy, terms.terms[0], (size_t)terms.termLens[0]);
-    copy[terms.termLens[0]] = '\0';
-    *termOut = copy;
+    *termOut = terms.terms[0];
+    terms.terms[0] = NULL;
     *nTermOut = terms.termLens[0];
   }
   analyze_terms_buffer_free(&terms);
@@ -1740,26 +1729,12 @@ static int execute_query_collect_phrase_terms_with_tokenizer(
     analyze_terms_buffer_free(&analyzed);
     return SQLITE_NOMEM;
   }
-  memset(terms, 0, (size_t)analyzedCount * sizeof(ExecutePhraseTerm));
   int firstPosition = analyzed.positions[0];
   for (int i = 0; i < analyzedCount; i++) {
     terms[i].nTerm = analyzed.termLens[i];
-    int termCap = 0;
-    if (ar_checked_int_sum(terms[i].nTerm, 1, &termCap) != SQLITE_OK) {
-      execute_query_free_phrase_terms(terms, analyzed.count);
-      analyze_terms_buffer_free(&analyzed);
-      return SQLITE_TOOBIG;
-    }
-    terms[i].term = sqlite3_malloc64((sqlite3_uint64)termCap);
-    if (terms[i].term == NULL) {
-      execute_query_free_phrase_terms(terms, analyzed.count);
-      analyze_terms_buffer_free(&analyzed);
-      return SQLITE_NOMEM;
-    }
-    memcpy(terms[i].term, analyzed.terms[i], (size_t)terms[i].nTerm);
-    terms[i].term[terms[i].nTerm] = '\0';
-    int rel = analyzed.positions[i] - firstPosition;
-    terms[i].relPosition = (rel < 0) ? 0 : rel;
+    terms[i].term = analyzed.terms[i];
+    analyzed.terms[i] = NULL;
+    terms[i].relPosition = analyzed.positions[i] - firstPosition;
   }
   analyze_terms_buffer_free(&analyzed);
   *termsOut = terms;
@@ -2759,32 +2734,12 @@ static int execute_query_build_unwrapped_single_term_expression(const char *term
   return SQLITE_OK;
 }
 
-static int execute_query_unwrap_outer_parens(char **compiledInOut, int *nCompiledInOut) {
-  if (compiledInOut == NULL || *compiledInOut == NULL || nCompiledInOut == NULL || *nCompiledInOut < 2) {
-    return SQLITE_OK;
+static void execute_query_unwrap_outer_parens(char *compiled, int *length) {
+  if (*length >= 2 && compiled[0] == '(' && compiled[*length - 1] == ')') {
+    *length -= 2;
+    memmove(compiled, compiled + 1, (size_t)*length);
+    compiled[*length] = '\0';
   }
-  char *compiled = *compiledInOut;
-  int nCompiled = *nCompiledInOut;
-  if (compiled[0] != '(' || compiled[nCompiled - 1] != ')') {
-    return SQLITE_OK;
-  }
-  int nInner = nCompiled - 2;
-  int innerCap = 0;
-  if (ar_checked_int_sum(nInner, 1, &innerCap) != SQLITE_OK) {
-    return SQLITE_TOOBIG;
-  }
-  char *inner = sqlite3_malloc64((sqlite3_uint64)innerCap);
-  if (inner == NULL) {
-    return SQLITE_NOMEM;
-  }
-  if (nInner > 0) {
-    memcpy(inner, compiled + 1, (size_t)nInner);
-  }
-  inner[nInner] = '\0';
-  sqlite3_free(compiled);
-  *compiledInOut = inner;
-  *nCompiledInOut = nInner;
-  return SQLITE_OK;
 }
 
 typedef struct ExecutePhraseClauseView {
@@ -2849,7 +2804,7 @@ static int execute_query_compile_leaf_for_field(
       if (parseRc != 3 && execute_query_parse_pattern_token_clause(clause, &pattern) == 0) {
         int patternRc = execute_query_build_pattern_compiled((sqlite3 *)ctx, runtimeFieldKind, &pattern, compiledOut, nCompiledOut);
         if (patternRc == SQLITE_OK) {
-          patternRc = execute_query_unwrap_outer_parens(compiledOut, nCompiledOut);
+          execute_query_unwrap_outer_parens(*compiledOut, nCompiledOut);
         }
         return patternRc == SQLITE_OK      ? EXECUTE_QUERY_COMPILE_OK
                : patternRc == SQLITE_NOMEM ? EXECUTE_QUERY_COMPILE_NOMEM
@@ -2898,13 +2853,7 @@ static int execute_query_compile_leaf_for_field(
   if (rc != SQLITE_OK) {
     return EXECUTE_QUERY_COMPILE_NOMEM;
   }
-  rc = execute_query_unwrap_outer_parens(compiledOut, nCompiledOut);
-  if (rc != SQLITE_OK) {
-    sqlite3_free(*compiledOut);
-    *compiledOut = NULL;
-    *nCompiledOut = 0;
-    return EXECUTE_QUERY_COMPILE_NOMEM;
-  }
+  execute_query_unwrap_outer_parens(*compiledOut, nCompiledOut);
   return EXECUTE_QUERY_COMPILE_OK;
 }
 

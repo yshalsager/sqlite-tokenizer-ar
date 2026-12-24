@@ -126,7 +126,7 @@ static int plan_query_compile_phrase(
   }
   execute_query_free_phrase_terms(terms, termCount);
   if (rc == SQLITE_OK && *compiledOut != NULL) {
-    rc = execute_query_unwrap_outer_parens(compiledOut, nCompiledOut);
+    execute_query_unwrap_outer_parens(*compiledOut, nCompiledOut);
   }
   return rc;
 }
