@@ -266,11 +266,13 @@ Supported optional arguments:
 - `stopwords`
 - `disable_stopwords`
 - `honorific_expansions`
+- `extended_normalization`
 
 Accepted forms:
 
 - `tokenize='sqlite_tokenizer_ar stem_exclusion كتابها stem_exclusion مصطلح'`
 - `tokenize='sqlite_tokenizer_ar honorific_expansions'`
+- `tokenize='sqlite_tokenizer_ar extended_normalization'`
 
 Behavior:
 
@@ -278,6 +280,7 @@ Behavior:
 - Stem-exclusion terms are normalized before comparison, so surface forms such as `مدرسة` match the normalized pre-stem token `مدرسه`.
 - All other pipeline stages still apply.
 - `honorific_expansions` is off by default. When enabled, it expands a small built-in honorific private-use glyph map before token segmentation, then runs the normal analyzer pipeline on the expanded phrase.
+- `extended_normalization` is off by default because it goes beyond Lucene. It removes Quranic marks, dagger alef, soft hyphens, ZWNJ/ZWJ and direction marks, maps `ٱ`, `ی` and `ک` to `ا`, `ي` and `ك`, and spells presentation forms such as `ﻋﻠﻢ` as ordinary letters, all before stopwords and stemming. So `هٰذا` matches `هذا`, but `ٱلكتٰب` becomes `الكتب`, not `الكتاب`. Rebuild the index after changing it.
 - Unknown tokenizer arguments are rejected so option typos fail during virtual-table creation.
 
 Example:
@@ -352,6 +355,8 @@ SELECT sqlite_tokenizer_ar_analyze_positions_json('المنصور في اللغ�
 
 ### 3) `sqlite_tokenizer_ar_normalize(...)`
 
+`ignore_diacritics` also removes Quranic marks and invisible formatting characters. `ignore_letter_forms` also unifies `ٱ`, `ی` and `ک` and spells out presentation forms.
+
 Signature:
 
 ```text
@@ -423,7 +428,7 @@ sqlite_tokenizer_ar_highlight_normalized_matches(
 - `terms_json` is a JSON string array parsed by the extension; JSON1 is not required.
 - `mode='any'` highlights any matching term.
 - `mode='all'` returns `NULL` unless every non-empty term has at least one match, then highlights matched raw terms.
-- `mode='phrase'` treats one item as the raw phrase, or joins multiple non-empty items with one ASCII space.
+- `mode='phrase'` treats one item as the raw phrase, or joins multiple non-empty items. Any run of spaces and punctuation between words matches.
 - Overlaps are sorted by start ascending, then length descending; the first selected non-overlapping span wins.
 - Matching uses relaxed normalization for diacritics, hamza forms, letter forms, digit forms, and lowercase, while output preserves original text.
 
@@ -647,7 +652,7 @@ Current behavior:
 - `sqlite_tokenizer_ar_parse_query_ast_json` supports:
   - fixture-covered parser shapes in `tests/fixtures/queries/inputs.smoke|complex|snippets.jsonl`, including grouped/nested clauses used by the current query-compat gates.
 - `sqlite_tokenizer_ar_iter_query_ast_leaves_json` returns flattened AST leaves with composed occur semantics (`MUST/SHOULD/MUST_NOT`) for ranking/planner helpers.
-- `sqlite_tokenizer_ar_plan_query_json` is schema-independent. It returns per-field `MATCH` templates, raw phrase verification terms under `verify[].raw_terms`, and unresolved corpus-dependent suffix/wildcard/fuzzy expansion descriptors. Expansion placeholders such as `$page_1` must be replaced with safely quoted FTS terms before execution. `options_json` accepts the existing search-option names plus `tokenizer_args`, an array containing the exact tokenizer arguments used to create the target FTS table. Callers must not execute plans with a non-empty `unsupported` array; boost ranking, strict-form verification, phrase slop, and phrase verification inside optional or ambiguous boolean branches are reported there until their metadata contracts are defined.
+- `sqlite_tokenizer_ar_plan_query_json` is schema-independent. It returns per-field `MATCH` templates, raw phrase verification terms under `verify[].raw_terms`, and unresolved corpus-dependent suffix/wildcard/fuzzy expansion descriptors. Expansion placeholders such as `$page_1` must be replaced with safely quoted FTS terms before execution. FTS5 analyzes `MATCH` strings again, which can change an already analyzed term (`والد` becomes `الد`), so start each quoted term with U+E001 to have the tokenizer use it verbatim. The planner adds the same prefix to its own terms when they need it. `options_json` accepts the existing search-option names plus `tokenizer_args`, an array containing the exact tokenizer arguments used to create the target FTS table. Callers must not execute plans with a non-empty `unsupported` array; boost ranking, strict-form verification, phrase slop, and phrase verification inside optional or ambiguous boolean branches are reported there until their metadata contracts are defined.
 - `sqlite_tokenizer_ar_execute_query_json` runs the fixture-covered C planner/ranker/snippet backend. It requires the canonical query-compat schema: `page_fts`, `page_doc_map`, `page_content_store`, `title_fts`, `title_doc_map`, and `title_content_store`. It also creates `qcv_page_vocab`, `qcv_page_vocab_inst`, `qcv_title_vocab`, and `qcv_title_vocab_inst`. It is intentionally registered without `SQLITE_DETERMINISTIC` and with `SQLITE_DIRECTONLY` when supported by SQLite.
 
 ```sql

@@ -704,6 +704,61 @@ static int execute_query_append_match_term(char **json, int *jsonLen, int *jsonC
   return rc;
 }
 
+static const ArabicTokenizer kDefaultTokenizer = {0};
+
+/* Appends space-separated analyzed terms as one quoted MATCH string, guarding terms a second analysis would change. */
+static int execute_query_append_analyzed_terms(
+    const ArabicTokenizer *tokenizer, char **json, int *jsonLen, int *jsonCap, const char *terms, int nTerms) {
+  AnalyzeTermsBuffer analyzed;
+  memset(&analyzed, 0, sizeof(analyzed));
+  int rc = arabic_tokenize((Fts5Tokenizer *)tokenizer, &analyzed, FTS5_TOKENIZE_QUERY, terms, nTerms, analyze_collect_token);
+  int stable = 1;
+  int pos = 0;
+  for (int i = 0; rc == SQLITE_OK && stable && i < analyzed.count; i++) {
+    int gap = i > 0 ? 1 : 0;
+    stable = nTerms - pos >= analyzed.termLens[i] + gap && (gap == 0 || terms[pos] == ' ') &&
+             memcmp(terms + pos + gap, analyzed.terms[i], (size_t)analyzed.termLens[i]) == 0;
+    pos += analyzed.termLens[i] + gap;
+  }
+  analyze_terms_buffer_free(&analyzed);
+  if (rc != SQLITE_OK) {
+    return rc;
+  }
+  if (stable && pos == nTerms) {
+    return execute_query_append_match_term(json, jsonLen, jsonCap, terms, nTerms);
+  }
+  char *guarded = sqlite3_mprintf("%s%.*s", ANALYZED_QUERY_PREFIX, nTerms, terms);
+  if (guarded == NULL) {
+    return SQLITE_NOMEM;
+  }
+  rc = execute_query_append_match_term(json, jsonLen, jsonCap, guarded, nTerms + ANALYZED_QUERY_PREFIX_LEN);
+  sqlite3_free(guarded);
+  return rc;
+}
+
+/* Prefixes go through the analyzer as FTS5 always did, unless it would discard them. */
+static int execute_query_append_prefix_term(
+    const ArabicTokenizer *tokenizer, char **json, int *jsonLen, int *jsonCap, const char *prefix, int nPrefix) {
+  AnalyzeTermsBuffer analyzed;
+  memset(&analyzed, 0, sizeof(analyzed));
+  int rc = arabic_tokenize((Fts5Tokenizer *)tokenizer, &analyzed, FTS5_TOKENIZE_QUERY, prefix, nPrefix, analyze_collect_token);
+  int count = analyzed.count;
+  analyze_terms_buffer_free(&analyzed);
+  if (rc != SQLITE_OK) {
+    return rc;
+  }
+  char *guarded = count > 0 ? NULL : sqlite3_mprintf("%s%.*s", ANALYZED_QUERY_PREFIX, nPrefix, prefix);
+  if (count > 0) {
+    rc = execute_query_append_match_term(json, jsonLen, jsonCap, prefix, nPrefix);
+  } else if (guarded == NULL) {
+    rc = SQLITE_NOMEM;
+  } else {
+    rc = execute_query_append_match_term(json, jsonLen, jsonCap, guarded, nPrefix + ANALYZED_QUERY_PREFIX_LEN);
+  }
+  sqlite3_free(guarded);
+  return rc == SQLITE_OK ? json_builder_append_char(json, jsonLen, jsonCap, '*') : rc;
+}
+
 static int execute_query_build_payload(
     int requestedFieldKind,
     const char *pageCompiled,
@@ -1021,6 +1076,9 @@ static int execute_query_append_expanded_term(char ***termsOut, int *termCountOu
   return SQLITE_OK;
 }
 
+#define EXECUTE_QUERY_WILDCARD_MAX_EXPANSIONS 256
+#define EXECUTE_QUERY_FUZZY_MAX_EXPANSIONS 128
+
 static int execute_query_expand_wildcard_terms(
     sqlite3 *db,
     int fieldKind,
@@ -1164,12 +1222,34 @@ static int execute_query_build_single_token_compiled(const char *token, int nTok
 static int execute_query_build_unwrapped_single_term_expression(const char *term, int nTerm, char **compiledOut, int *nCompiledOut);
 static int execute_query_wrap_compiled_expression(const char *expr, int nExpr, char **compiledOut, int *nCompiledOut);
 
+static int execute_query_build_analyzed_term_compiled(
+    const ArabicTokenizer *tokenizer, const char *term, int nTerm, char **compiledOut, int *nCompiledOut) {
+  char *compiled = NULL;
+  int nCompiled = 0;
+  int compiledCap = 0;
+  int rc = json_builder_append_char(&compiled, &nCompiled, &compiledCap, '(');
+  if (rc == SQLITE_OK) {
+    rc = execute_query_append_analyzed_terms(tokenizer, &compiled, &nCompiled, &compiledCap, term, nTerm);
+  }
+  if (rc == SQLITE_OK) {
+    rc = json_builder_append_char(&compiled, &nCompiled, &compiledCap, ')');
+  }
+  if (rc != SQLITE_OK) {
+    sqlite3_free(compiled);
+    return rc;
+  }
+  compiled[nCompiled] = '\0';
+  *compiledOut = compiled;
+  *nCompiledOut = nCompiled;
+  return SQLITE_OK;
+}
+
 static int execute_query_build_pattern_compiled_from_terms(char **terms, int termCount, char **compiledOut, int *nCompiledOut) {
   if (termCount <= 0 || terms == NULL) {
     return execute_query_build_single_token_compiled("__nohit__", 9, compiledOut, nCompiledOut);
   }
   if (termCount == 1) {
-    return execute_query_build_single_token_compiled(terms[0], (int)strlen(terms[0]), compiledOut, nCompiledOut);
+    return execute_query_build_analyzed_term_compiled(&kDefaultTokenizer, terms[0], (int)strlen(terms[0]), compiledOut, nCompiledOut);
   }
 
   char *inner = NULL;
@@ -1183,7 +1263,7 @@ static int execute_query_build_pattern_compiled_from_terms(char **terms, int ter
         break;
       }
     }
-    rc = execute_query_append_match_term(&inner, &nInner, &innerCap, terms[i], (int)strlen(terms[i]));
+    rc = execute_query_append_analyzed_terms(&kDefaultTokenizer, &inner, &nInner, &innerCap, terms[i], (int)strlen(terms[i]));
   }
   if (rc == SQLITE_OK) {
     rc = json_builder_append_char(&inner, &nInner, &innerCap, ')');
@@ -1195,6 +1275,95 @@ static int execute_query_build_pattern_compiled_from_terms(char **terms, int ter
   inner[nInner] = '\0';
   rc = execute_query_wrap_compiled_expression(inner, nInner, compiledOut, nCompiledOut);
   sqlite3_free(inner);
+  return rc;
+}
+
+static int execute_query_build_wildcard_compiled(
+    sqlite3 *db, int fieldKind, const char *pattern, int nPattern, char **compiledOut, int *nCompiledOut) {
+  NormalizeOptions options = {
+      .ignoreDiacritics = 1,
+      .ignoreHamzaForms = 1,
+      .ignoreLetterForms = 1,
+      .ignoreDigitForms = 1,
+      .lowercase = 1,
+      .keepWildcards = 1,
+  };
+  char *normalized = NULL;
+  int nNormalized = 0;
+  int rc = normalize_text_with_options(pattern, nPattern, &options, &normalized, &nNormalized);
+  if (rc != SQLITE_OK) {
+    return rc;
+  }
+  int wildcards = 0;
+  char *glob = NULL;
+  int nGlob = 0;
+  int globCap = 0;
+  for (int i = 0; rc == SQLITE_OK && i < nNormalized; i++) {
+    wildcards += normalized[i] == '*' || normalized[i] == '?';
+    rc = normalized[i] == '[' ? json_builder_append_bytes(&glob, &nGlob, &globCap, "[[]", 3)
+                              : json_builder_append_char(&glob, &nGlob, &globCap, normalized[i]);
+  }
+
+  if (rc != SQLITE_OK) {
+    /* fall through to cleanup */
+  } else if (wildcards == nNormalized) {
+    rc = execute_query_build_single_token_compiled("__nohit__", 9, compiledOut, nCompiledOut);
+  } else if (wildcards == 1 && normalized[nNormalized - 1] == '*') {
+    char *compiled = NULL;
+    int nCompiled = 0;
+    int compiledCap = 0;
+    rc = json_builder_append_char(&compiled, &nCompiled, &compiledCap, '(');
+    if (rc == SQLITE_OK) {
+      rc = execute_query_append_prefix_term(&kDefaultTokenizer, &compiled, &nCompiled, &compiledCap, normalized, nNormalized - 1);
+    }
+    if (rc == SQLITE_OK) {
+      rc = json_builder_append_char(&compiled, &nCompiled, &compiledCap, ')');
+    }
+    if (rc == SQLITE_OK) {
+      compiled[nCompiled] = '\0';
+      *compiledOut = compiled;
+      *nCompiledOut = nCompiled;
+    } else {
+      sqlite3_free(compiled);
+    }
+  } else {
+    char **terms = NULL;
+    int termCount = 0;
+    rc = execute_query_expand_wildcard_terms(db, fieldKind, glob, nGlob, EXECUTE_QUERY_WILDCARD_MAX_EXPANSIONS, &terms, &termCount);
+    if (rc == SQLITE_OK) {
+      rc = execute_query_build_pattern_compiled_from_terms(terms, termCount, compiledOut, nCompiledOut);
+    }
+    execute_query_free_expanded_terms(terms, termCount);
+  }
+  sqlite3_free(glob);
+  sqlite3_free(normalized);
+  return rc;
+}
+
+static int execute_query_build_pattern_compiled(
+    sqlite3 *db, int fieldKind, const ExecutePatternTokenClause *pattern, char **compiledOut, int *nCompiledOut) {
+  if (pattern->scopeFieldKind != 0 && pattern->scopeFieldKind != fieldKind) {
+    return execute_query_build_single_token_compiled("__nohit__", 9, compiledOut, nCompiledOut);
+  }
+  if (pattern->hasWildcard) {
+    return execute_query_build_wildcard_compiled(
+        db, fieldKind, pattern->baseToken, pattern->nBaseToken, compiledOut, nCompiledOut);
+  }
+  char **terms = NULL;
+  int termCount = 0;
+  int rc = execute_query_expand_fuzzy_terms(
+      db,
+      fieldKind,
+      pattern->fuzzyBase,
+      pattern->nFuzzyBase,
+      pattern->fuzzyEdits,
+      EXECUTE_QUERY_FUZZY_MAX_EXPANSIONS,
+      &terms,
+      &termCount);
+  if (rc == SQLITE_OK) {
+    rc = execute_query_build_pattern_compiled_from_terms(terms, termCount, compiledOut, nCompiledOut);
+  }
+  execute_query_free_expanded_terms(terms, termCount);
   return rc;
 }
 
@@ -1658,6 +1827,7 @@ static int execute_query_collect_phrase_terms(const char *text, int nText, Execu
 }
 
 static int execute_query_build_phrase_compiled(
+    const ArabicTokenizer *tokenizer,
     const ExecutePhraseTerm *terms,
     int termCount,
     int explicitSlop,
@@ -1667,7 +1837,7 @@ static int execute_query_build_phrase_compiled(
     return execute_query_build_single_token_compiled("__nohit__", 9, compiledOut, nCompiledOut);
   }
   if (termCount == 1) {
-    return execute_query_build_single_token_compiled(terms[0].term, terms[0].nTerm, compiledOut, nCompiledOut);
+    return execute_query_build_analyzed_term_compiled(tokenizer, terms[0].term, terms[0].nTerm, compiledOut, nCompiledOut);
   }
 
   int implicitSlop = terms[termCount - 1].relPosition - (termCount - 1);
@@ -1684,27 +1854,21 @@ static int execute_query_build_phrase_compiled(
   int compiledCap = 0;
   int rc = json_builder_append_char(&compiled, &nCompiled, &compiledCap, '(');
   if (effectiveSlop <= 0) {
-    if (rc == SQLITE_OK) {
-      rc = json_builder_append_char(&compiled, &nCompiled, &compiledCap, '"');
-    }
+    char *joined = NULL;
+    int nJoined = 0;
+    int joinedCap = 0;
     for (int i = 0; rc == SQLITE_OK && i < termCount; i++) {
       if (i > 0) {
-        rc = json_builder_append_char(&compiled, &nCompiled, &compiledCap, ' ');
-        if (rc != SQLITE_OK) {
-          break;
-        }
+        rc = json_builder_append_char(&joined, &nJoined, &joinedCap, ' ');
       }
-      for (int j = 0; rc == SQLITE_OK && j < terms[i].nTerm; j++) {
-        if (terms[i].term[j] == '"') {
-          rc = json_builder_append_bytes(&compiled, &nCompiled, &compiledCap, "\"\"", 2);
-        } else {
-          rc = json_builder_append_char(&compiled, &nCompiled, &compiledCap, terms[i].term[j]);
-        }
+      if (rc == SQLITE_OK) {
+        rc = json_builder_append_bytes(&joined, &nJoined, &joinedCap, terms[i].term, terms[i].nTerm);
       }
     }
     if (rc == SQLITE_OK) {
-      rc = json_builder_append_char(&compiled, &nCompiled, &compiledCap, '"');
+      rc = execute_query_append_analyzed_terms(tokenizer, &compiled, &nCompiled, &compiledCap, joined, nJoined);
     }
+    sqlite3_free(joined);
   } else {
     if (rc == SQLITE_OK) {
       rc = json_builder_append_bytes(&compiled, &nCompiled, &compiledCap, "NEAR(", 5);
@@ -1716,7 +1880,7 @@ static int execute_query_build_phrase_compiled(
           break;
         }
       }
-      rc = execute_query_append_match_term(&compiled, &nCompiled, &compiledCap, terms[i].term, terms[i].nTerm);
+      rc = execute_query_append_analyzed_terms(tokenizer, &compiled, &nCompiled, &compiledCap, terms[i].term, terms[i].nTerm);
     }
     if (rc == SQLITE_OK) {
       rc = json_builder_append_bytes(&compiled, &nCompiled, &compiledCap, ", ", 2);
@@ -2001,6 +2165,40 @@ static int execute_query_count_phrase_frequency(
   return rc;
 }
 
+/*
+ * The index numbers tokens without the gaps stopwords leave, so only a gapless exact phrase can be matched there.
+ * Other phrases use it to find rows holding every term, and positions are checked against the text.
+ */
+static int execute_query_build_phrase_candidates(
+    const ExecutePhraseTerm *terms, int termCount, int slop, char **matchOut, int *nMatchOut) {
+  int contiguous = slop <= 0;
+  for (int i = 1; i < termCount; i++) {
+    contiguous &= terms[i].relPosition == terms[i - 1].relPosition + 1;
+  }
+  if (contiguous) {
+    return execute_query_build_phrase_compiled(&kDefaultTokenizer, terms, termCount, 0, matchOut, nMatchOut);
+  }
+  char *match = NULL;
+  int nMatch = 0;
+  int matchCap = 0;
+  int rc = SQLITE_OK;
+  for (int i = 0; rc == SQLITE_OK && i < termCount; i++) {
+    if (i > 0) {
+      rc = json_builder_append_bytes(&match, &nMatch, &matchCap, " AND ", 5);
+    }
+    if (rc == SQLITE_OK) {
+      rc = execute_query_append_analyzed_terms(&kDefaultTokenizer, &match, &nMatch, &matchCap, terms[i].term, terms[i].nTerm);
+    }
+  }
+  if (rc != SQLITE_OK) {
+    sqlite3_free(match);
+    return rc;
+  }
+  *matchOut = match;
+  *nMatchOut = nMatch;
+  return SQLITE_OK;
+}
+
 static int execute_query_collect_phrase_hits(
     sqlite3 *db,
     int fieldKind,
@@ -2034,8 +2232,6 @@ static int execute_query_collect_phrase_hits(
   }
 
   float weight = 0.0f;
-  int rarest = 0;
-  int rarestDocFreq = INT_MAX;
   for (int i = 0; i < phraseTermCount; i++) {
     int docFreq = 0;
     rc = execute_query_load_doc_freq(db, fieldKind, phraseTerms[i].term, phraseTerms[i].nTerm, &docFreq);
@@ -2047,10 +2243,6 @@ static int execute_query_collect_phrase_hits(
       sqlite3_free(lens);
       return SQLITE_OK;
     }
-    if (docFreq < rarestDocFreq) {
-      rarest = i;
-      rarestDocFreq = docFreq;
-    }
     float idf = 0.0f;
     rc = execute_query_lucene_idf_via_sql(db, docCount, docFreq, &idf);
     if (rc != SQLITE_OK) {
@@ -2060,9 +2252,10 @@ static int execute_query_collect_phrase_hits(
     weight = execute_query_f32_add(weight, idf);
   }
 
-  const char *candidateSql = (fieldKind == 1)
-                                 ? "SELECT m.rowid, m.book_id, m.page_id FROM qcv_page_vocab_inst v JOIN page_doc_map m ON m.rowid = v.doc WHERE v.term = ? GROUP BY m.rowid, m.book_id, m.page_id"
-                                 : "SELECT m.rowid, m.book_id, m.title_id FROM qcv_title_vocab_inst v JOIN title_doc_map m ON m.rowid = v.doc WHERE v.term = ? GROUP BY m.rowid, m.book_id, m.title_id";
+  const char *candidateSql =
+      (fieldKind == 1)
+          ? "SELECT m.rowid, m.book_id, m.page_id FROM page_fts f JOIN page_doc_map m ON m.rowid = f.rowid WHERE page_fts MATCH ?"
+          : "SELECT m.rowid, m.book_id, m.title_id FROM title_fts f JOIN title_doc_map m ON m.rowid = f.rowid WHERE title_fts MATCH ?";
   const char *sourceSql = (fieldKind == 1) ? "SELECT body FROM page_content_store WHERE rowid = ?"
                                            : "SELECT title FROM title_content_store WHERE rowid = ?";
 
@@ -2077,7 +2270,12 @@ static int execute_query_collect_phrase_hits(
     rc = sqlite3_prepare_v2(db, "SELECT sqlite_tokenizer_ar_lucene_term_score(?, ?, ?, ?, ?, ?)", -1, &scoreStmt, NULL);
   }
   if (rc == SQLITE_OK) {
-    rc = sqlite3_bind_text(candidateStmt, 1, phraseTerms[rarest].term, phraseTerms[rarest].nTerm, SQLITE_TRANSIENT);
+    char *candidateMatch = NULL;
+    int nCandidateMatch = 0;
+    rc = execute_query_build_phrase_candidates(phraseTerms, phraseTermCount, phraseSlop, &candidateMatch, &nCandidateMatch);
+    if (rc == SQLITE_OK) {
+      rc = sqlite3_bind_text(candidateStmt, 1, candidateMatch, nCandidateMatch, sqlite3_free);
+    }
   }
   if (rc != SQLITE_OK) {
     sqlite3_finalize(candidateStmt);
@@ -2610,7 +2808,7 @@ static int execute_query_append_boolean_clause_compiled(
     char *phraseCompiled = NULL;
     int nPhraseCompiled = 0;
     int rc = execute_query_build_phrase_compiled(
-        clause->phraseTerms, clause->phraseTermCount, clause->phraseSlop, &phraseCompiled, &nPhraseCompiled);
+        &kDefaultTokenizer, clause->phraseTerms, clause->phraseTermCount, clause->phraseSlop, &phraseCompiled, &nPhraseCompiled);
     if (rc != SQLITE_OK) {
       sqlite3_free(phraseCompiled);
       return rc;
@@ -2856,18 +3054,29 @@ static int execute_query_compile_ast_expression(
 
 static int execute_query_compile_leaf_for_field(
     void *ctx, const ParsedSimpleAstClause *clause, int runtimeFieldKind, char **compiledOut, int *nCompiledOut) {
-  (void)ctx;
   if (token_equals_ascii_ci(clause->kind, clause->nKind, "token")) {
     ExecuteParsedTokenClause tokenClause;
     memset(&tokenClause, 0, sizeof(tokenClause));
     int parseRc = execute_query_parse_token_clause(clause, &tokenClause);
     if (parseRc != 0) {
       execute_query_free_parsed_token_clause(&tokenClause);
+      ExecutePatternTokenClause pattern;
+      if (parseRc != 3 && execute_query_parse_pattern_token_clause(clause, &pattern) == 0) {
+        int patternRc = execute_query_build_pattern_compiled((sqlite3 *)ctx, runtimeFieldKind, &pattern, compiledOut, nCompiledOut);
+        if (patternRc == SQLITE_OK) {
+          patternRc = execute_query_unwrap_outer_parens(compiledOut, nCompiledOut);
+        }
+        return patternRc == SQLITE_OK ? EXECUTE_QUERY_COMPILE_OK : EXECUTE_QUERY_COMPILE_NOMEM;
+      }
       return parseRc == 3 ? EXECUTE_QUERY_COMPILE_NOMEM : EXECUTE_QUERY_COMPILE_UNSUPPORTED;
     }
     ExecuteCompiledTokenState tokenState;
     memset(&tokenState, 0, sizeof(tokenState));
     execute_query_resolve_compiled_token_state_for_field(&tokenClause, runtimeFieldKind, &tokenState);
+    if (tokenState.isStopwordNoHit) {
+      execute_query_free_parsed_token_clause(&tokenClause);
+      return EXECUTE_QUERY_COMPILE_OK;
+    }
     int rc = execute_query_build_unwrapped_single_term_expression(tokenState.token, tokenState.nToken, compiledOut, nCompiledOut);
     execute_query_free_parsed_token_clause(&tokenClause);
     return rc == SQLITE_OK ? EXECUTE_QUERY_COMPILE_OK : EXECUTE_QUERY_COMPILE_NOMEM;
@@ -2893,7 +3102,11 @@ static int execute_query_compile_leaf_for_field(
   if (rc != SQLITE_OK) {
     return EXECUTE_QUERY_COMPILE_NOMEM;
   }
-  rc = execute_query_build_phrase_compiled(phraseTerms, phraseTermCount, view.slop, compiledOut, nCompiledOut);
+  if (phraseTermCount == 0) {
+    execute_query_free_phrase_terms(phraseTerms, phraseTermCount);
+    return EXECUTE_QUERY_COMPILE_OK;
+  }
+  rc = execute_query_build_phrase_compiled(&kDefaultTokenizer, phraseTerms, phraseTermCount, view.slop, compiledOut, nCompiledOut);
   execute_query_free_phrase_terms(phraseTerms, phraseTermCount);
   if (rc != SQLITE_OK) {
     return EXECUTE_QUERY_COMPILE_NOMEM;
@@ -2908,6 +3121,7 @@ static int execute_query_compile_leaf_for_field(
   return EXECUTE_QUERY_COMPILE_OK;
 }
 
+/* Leaves and groups that analyze to nothing succeed with a NULL result, and the enclosing boolean drops them. */
 static int execute_query_compile_ast_clause(
     const ParsedSimpleAstClause *clause,
     int runtimeFieldKind,
@@ -2917,7 +3131,7 @@ static int execute_query_compile_ast_clause(
     int depth,
     char **compiledOut,
     int *nCompiledOut) {
-  if (depth > 16) {
+  if (depth > QUERY_AST_MAX_DEPTH) {
     return unsupportedRc;
   }
   if (token_equals_ascii_ci(clause->kind, clause->nKind, "group")) {
@@ -2956,39 +3170,49 @@ static int execute_query_compile_ast_expression(
     int depth,
     char **compiledOut,
     int *nCompiledOut) {
-  if (depth > 16) {
+  if (depth > QUERY_AST_MAX_DEPTH) {
     return unsupportedRc;
   }
-  ParsedSimpleAstClause clauses[2];
+  ParsedSimpleAstClause *clauses = ar_malloc_array(2, sizeof(ParsedSimpleAstClause));
+  if (clauses == NULL) {
+    return EXECUTE_QUERY_COMPILE_NOMEM;
+  }
   int clauseCount = 0;
-  if (!parse_simple_query_ast_clauses(query, nQuery, &clauses[0], &clauses[1], &clauseCount) || clauseCount <= 0) {
-    return unsupportedRc;
-  }
   char *compiledNodes[2] = {NULL, NULL};
   int nCompiledNodes[2] = {0, 0};
-  int occurKinds[2] = {0, 0}; /* 1=must, 2=should, 3=must_not */
+  int occurKinds[2] = {0, 0}; /* 0=dropped, 1=must, 2=should, 3=must_not */
   int mustCount = 0;
   int shouldCount = 0;
   int mustNotCount = 0;
-  for (int i = 0; i < clauseCount; i++) {
-    int rc = execute_query_compile_ast_clause(
+  int compileRc = SQLITE_OK;
+  if (!parse_simple_query_ast_clauses(query, nQuery, &clauses[0], &clauses[1], &clauseCount) || clauseCount <= 0) {
+    compileRc = unsupportedRc;
+  }
+  for (int i = 0; compileRc == SQLITE_OK && i < clauseCount; i++) {
+    compileRc = execute_query_compile_ast_clause(
         &clauses[i], runtimeFieldKind, compileLeaf, compileContext, unsupportedRc, depth + 1, &compiledNodes[i], &nCompiledNodes[i]);
-    if (rc != SQLITE_OK) {
-      sqlite3_free(compiledNodes[0]);
-      sqlite3_free(compiledNodes[1]);
-      return rc;
+    if (compileRc != SQLITE_OK || compiledNodes[i] == NULL) {
+      continue;
     }
-    int occurKind = 2;
     if (token_equals_ascii_ci(clauses[i].occur, clauses[i].nOccur, "MUST")) {
-      occurKind = 1;
+      occurKinds[i] = 1;
       mustCount++;
     } else if (token_equals_ascii_ci(clauses[i].occur, clauses[i].nOccur, "MUST_NOT")) {
-      occurKind = 3;
+      occurKinds[i] = 3;
       mustNotCount++;
     } else {
+      occurKinds[i] = 2;
       shouldCount++;
     }
-    occurKinds[i] = occurKind;
+  }
+  sqlite3_free(clauses);
+  if (compileRc != SQLITE_OK) {
+    sqlite3_free(compiledNodes[0]);
+    sqlite3_free(compiledNodes[1]);
+    return compileRc;
+  }
+  if (mustCount + shouldCount + mustNotCount == 0) {
+    return EXECUTE_QUERY_COMPILE_OK;
   }
 
   char *positive = NULL;
@@ -3073,20 +3297,37 @@ static int execute_query_compile_ast_expression(
   return EXECUTE_QUERY_COMPILE_OK;
 }
 
+static int execute_query_compile_query_expression(
+    const char *query,
+    int nQuery,
+    int runtimeFieldKind,
+    ExecuteQueryCompileLeaf compileLeaf,
+    void *compileContext,
+    int unsupportedRc,
+    char **compiledOut,
+    int *nCompiledOut) {
+  int rc = execute_query_compile_ast_expression(
+      query, nQuery, runtimeFieldKind, compileLeaf, compileContext, unsupportedRc, 0, compiledOut, nCompiledOut);
+  if (rc == SQLITE_OK && *compiledOut == NULL) {
+    return execute_query_build_unwrapped_single_term_expression("__nohit__", 9, compiledOut, nCompiledOut);
+  }
+  return rc;
+}
+
 static int execute_query_compile_query_expression_for_field(
+    sqlite3 *db,
     const char *query,
     int nQuery,
     int runtimeFieldKind,
     char **compiledOut,
     int *nCompiledOut) {
-  return execute_query_compile_ast_expression(
+  return execute_query_compile_query_expression(
       query,
       nQuery,
       runtimeFieldKind,
       execute_query_compile_leaf_for_field,
-      NULL,
+      db,
       EXECUTE_QUERY_COMPILE_UNSUPPORTED,
-      0,
       compiledOut,
       nCompiledOut);
 }
@@ -3176,21 +3417,17 @@ static int execute_query_collect_boosted_tokens_from_clauses(
     }
 
     if (token_equals_ascii_ci(clause->kind, clause->nKind, "group")) {
-      ParsedSimpleAstClause innerA;
-      ParsedSimpleAstClause innerB;
+      ParsedSimpleAstClause *innerClauses = ar_malloc_array(2, sizeof(ParsedSimpleAstClause));
+      if (innerClauses == NULL) {
+        return SQLITE_NOMEM;
+      }
       int innerCount = 0;
-      if (!parse_simple_query_ast_clauses(clause->value, clause->nValue, &innerA, &innerB, &innerCount)) {
-        continue;
-      }
-      ParsedSimpleAstClause innerClauses[2];
-      if (innerCount > 0) {
-        innerClauses[0] = innerA;
-      }
-      if (innerCount > 1) {
-        innerClauses[1] = innerB;
-      }
-      int rcInner = execute_query_collect_boosted_tokens_from_clauses(
+      int rcInner = SQLITE_OK;
+      if (parse_simple_query_ast_clauses(clause->value, clause->nValue, &innerClauses[0], &innerClauses[1], &innerCount)) {
+        rcInner = execute_query_collect_boosted_tokens_from_clauses(
           innerClauses, innerCount, runtimeFieldKind, tokensOut, tokenCountOut, tokenCapOut);
+      }
+      sqlite3_free(innerClauses);
       if (rcInner != SQLITE_OK) {
         return rcInner;
       }
@@ -3210,21 +3447,17 @@ static int execute_query_collect_boosted_tokens_from_clauses(
       if (scopeFieldKind == 0 || scopeFieldKind != runtimeFieldKind) {
         continue;
       }
-      ParsedSimpleAstClause innerA;
-      ParsedSimpleAstClause innerB;
+      ParsedSimpleAstClause *innerClauses = ar_malloc_array(2, sizeof(ParsedSimpleAstClause));
+      if (innerClauses == NULL) {
+        return SQLITE_NOMEM;
+      }
       int innerCount = 0;
-      if (!parse_simple_query_ast_clauses(innerQuery, nInnerQuery, &innerA, &innerB, &innerCount)) {
-        continue;
-      }
-      ParsedSimpleAstClause innerClauses[2];
-      if (innerCount > 0) {
-        innerClauses[0] = innerA;
-      }
-      if (innerCount > 1) {
-        innerClauses[1] = innerB;
-      }
-      int rcInner = execute_query_collect_boosted_tokens_from_clauses(
+      int rcInner = SQLITE_OK;
+      if (parse_simple_query_ast_clauses(innerQuery, nInnerQuery, &innerClauses[0], &innerClauses[1], &innerCount)) {
+        rcInner = execute_query_collect_boosted_tokens_from_clauses(
           innerClauses, innerCount, runtimeFieldKind, tokensOut, tokenCountOut, tokenCapOut);
+      }
+      sqlite3_free(innerClauses);
       if (rcInner != SQLITE_OK) {
         return rcInner;
       }
@@ -3566,6 +3799,18 @@ static void udf_sqlite_tokenizer_ar_execute_query_json(sqlite3_context *context,
       (clauseCount == 2 && (execute_query_clause_is_group_like(&clauseA) || execute_query_clause_is_group_like(&clauseB)))) {
     modeRecursiveBm25 = 1;
   }
+  if (clauseCount == 2) {
+    ExecutePatternTokenClause pattern;
+    int aMust = token_equals_ascii_ci(clauseA.occur, clauseA.nOccur, "MUST");
+    int bMust = token_equals_ascii_ci(clauseB.occur, clauseB.nOccur, "MUST");
+    int aMustNot = token_equals_ascii_ci(clauseA.occur, clauseA.nOccur, "MUST_NOT");
+    int bMustNot = token_equals_ascii_ci(clauseB.occur, clauseB.nOccur, "MUST_NOT");
+    if ((aMustNot && bMustNot) || (aMust != bMust && !aMustNot && !bMustNot) ||
+        execute_query_parse_pattern_token_clause(&clauseA, &pattern) == 0 ||
+        execute_query_parse_pattern_token_clause(&clauseB, &pattern) == 0) {
+      modeRecursiveBm25 = 1;
+    }
+  }
 
   if (!modeRecursiveBm25 && clauseCount == 1) {
     if (token_equals_ascii_ci(clauseA.occur, clauseA.nOccur, "MUST_NOT")) {
@@ -3802,13 +4047,10 @@ static void udf_sqlite_tokenizer_ar_execute_query_json(sqlite3_context *context,
       }
       if ((!booleanClauseA.isPhrase && booleanClauseA.token.analyzedCount != 1) ||
           (!booleanClauseB.isPhrase && booleanClauseB.token.analyzedCount != 1)) {
-        execute_query_free_boolean_clause(&booleanClauseA);
-        execute_query_free_boolean_clause(&booleanClauseB);
-        sqlite3_result_error(
-            context,
-            "C backend is not available: execute_query_json currently supports only analyzable token/phrase AND/OR queries",
-            -1);
-        return;
+        /* Stopwords and tokens that split need the general compiler. */
+        modeBoolean = 0;
+        modeBooleanNot = 0;
+        modeRecursiveBm25 = 1;
       }
 
       int parsedLeftKind = 0;
@@ -3838,7 +4080,7 @@ static void udf_sqlite_tokenizer_ar_execute_query_json(sqlite3_context *context,
           booleanClauseB.token.boost = parsedRightBoost;
         }
       }
-      modeBooleanMixed = 1;
+      modeBooleanMixed = !modeRecursiveBm25;
     }
   } else if (!modeRecursiveBm25) {
     sqlite3_result_error(
@@ -3874,10 +4116,10 @@ static void udf_sqlite_tokenizer_ar_execute_query_json(sqlite3_context *context,
   if (modeRecursiveBm25) {
     rc = SQLITE_OK;
     if (requestedFieldKind == 1 || requestedFieldKind == 3) {
-      rc = execute_query_compile_query_expression_for_field(query, nQuery, 1, &pageBooleanCompiled, &nPageBooleanCompiled);
+      rc = execute_query_compile_query_expression_for_field(db, query, nQuery, 1, &pageBooleanCompiled, &nPageBooleanCompiled);
     }
     if (rc == SQLITE_OK && (requestedFieldKind == 2 || requestedFieldKind == 3)) {
-      rc = execute_query_compile_query_expression_for_field(query, nQuery, 2, &titleBooleanCompiled, &nTitleBooleanCompiled);
+      rc = execute_query_compile_query_expression_for_field(db, query, nQuery, 2, &titleBooleanCompiled, &nTitleBooleanCompiled);
     }
     if (rc == EXECUTE_QUERY_COMPILE_UNSUPPORTED) {
       execute_query_free_parsed_token_clause(&tokenA);
@@ -3912,75 +4154,11 @@ static void udf_sqlite_tokenizer_ar_execute_query_json(sqlite3_context *context,
     nTitleCompiled = (titleBooleanCompiled != NULL) ? (int)strlen(titleBooleanCompiled) : 13;
   } else {
     if (modeTokenPattern) {
-      const int wildcardMaxExpansions = 256;
-      const int fuzzyMaxExpansions = 128;
       if (requestedFieldKind == 1 || requestedFieldKind == 3) {
-        if (tokenPattern.scopeFieldKind != 0 && tokenPattern.scopeFieldKind != 1) {
-          rc = execute_query_build_single_token_compiled("__nohit__", 9, &pageBooleanCompiled, &nPageBooleanCompiled);
-        } else {
-          char **expandedTerms = NULL;
-          int expandedCount = 0;
-          if (tokenPattern.hasWildcard) {
-            rc = execute_query_expand_wildcard_terms(
-                db,
-                1,
-                tokenPattern.baseToken,
-                tokenPattern.nBaseToken,
-                wildcardMaxExpansions,
-                &expandedTerms,
-                &expandedCount);
-          } else if (tokenPattern.isFuzzy) {
-            rc = execute_query_expand_fuzzy_terms(
-                db,
-                1,
-                tokenPattern.fuzzyBase,
-                tokenPattern.nFuzzyBase,
-                tokenPattern.fuzzyEdits,
-                fuzzyMaxExpansions,
-                &expandedTerms,
-                &expandedCount);
-          } else {
-            rc = SQLITE_ERROR;
-          }
-          if (rc == SQLITE_OK) {
-            rc = execute_query_build_pattern_compiled_from_terms(expandedTerms, expandedCount, &pageBooleanCompiled, &nPageBooleanCompiled);
-          }
-          execute_query_free_expanded_terms(expandedTerms, expandedCount);
-        }
+        rc = execute_query_build_pattern_compiled(db, 1, &tokenPattern, &pageBooleanCompiled, &nPageBooleanCompiled);
       }
       if (rc == SQLITE_OK && (requestedFieldKind == 2 || requestedFieldKind == 3)) {
-        if (tokenPattern.scopeFieldKind != 0 && tokenPattern.scopeFieldKind != 2) {
-          rc = execute_query_build_single_token_compiled("__nohit__", 9, &titleBooleanCompiled, &nTitleBooleanCompiled);
-        } else {
-          char **expandedTerms = NULL;
-          int expandedCount = 0;
-          if (tokenPattern.hasWildcard) {
-            rc = execute_query_expand_wildcard_terms(
-                db,
-                2,
-                tokenPattern.baseToken,
-                tokenPattern.nBaseToken,
-                wildcardMaxExpansions,
-                &expandedTerms,
-                &expandedCount);
-          } else if (tokenPattern.isFuzzy) {
-            rc = execute_query_expand_fuzzy_terms(
-                db,
-                2,
-                tokenPattern.fuzzyBase,
-                tokenPattern.nFuzzyBase,
-                tokenPattern.fuzzyEdits,
-                fuzzyMaxExpansions,
-                &expandedTerms,
-                &expandedCount);
-          } else {
-            rc = SQLITE_ERROR;
-          }
-          if (rc == SQLITE_OK) {
-            rc = execute_query_build_pattern_compiled_from_terms(expandedTerms, expandedCount, &titleBooleanCompiled, &nTitleBooleanCompiled);
-          }
-          execute_query_free_expanded_terms(expandedTerms, expandedCount);
-        }
+        rc = execute_query_build_pattern_compiled(db, 2, &tokenPattern, &titleBooleanCompiled, &nTitleBooleanCompiled);
       }
       if (rc != SQLITE_OK) {
         execute_query_free_parsed_token_clause(&tokenA);
@@ -4137,7 +4315,7 @@ static void udf_sqlite_tokenizer_ar_execute_query_json(sqlite3_context *context,
             &tokenA, &tokenB, opAnd, modeBooleanNot, 0, &compiledExpr, &nCompiledExpr);
       }
     } else if (modePhrase) {
-      rc = execute_query_build_phrase_compiled(phraseTerms, phraseTermCount, phraseSlop, &compiledExpr, &nCompiledExpr);
+      rc = execute_query_build_phrase_compiled(&kDefaultTokenizer, phraseTerms, phraseTermCount, phraseSlop, &compiledExpr, &nCompiledExpr);
     } else {
       rc = execute_query_build_simple_token_compiled_for_field(&tokenA, 0, &compiledExpr, &nCompiledExpr);
     }

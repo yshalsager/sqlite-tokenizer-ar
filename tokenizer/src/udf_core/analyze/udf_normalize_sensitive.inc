@@ -62,7 +62,7 @@ static void udf_sqlite_tokenizer_ar_has_sensitive_forms(sqlite3_context *context
       continue;
     }
     pos += consumed;
-    if (checkDiacritics && (cp == 0x0640 || is_arabic_diacritic_strict(cp))) {
+    if (checkDiacritics && is_ignorable_mark(cp)) {
       sqlite3_result_int(context, 1);
       return;
     }
@@ -70,7 +70,7 @@ static void udf_sqlite_tokenizer_ar_has_sensitive_forms(sqlite3_context *context
       sqlite3_result_int(context, 1);
       return;
     }
-    if (checkLetterForms && (cp == 0x0649 || cp == 0x0629)) {
+    if (checkLetterForms && (cp == 0x0649 || cp == 0x0629 || unify_letter_variant(cp) != cp || is_presentation_form(cp))) {
       sqlite3_result_int(context, 1);
       return;
     }
@@ -82,6 +82,29 @@ static void udf_sqlite_tokenizer_ar_has_sensitive_forms(sqlite3_context *context
   sqlite3_result_int(context, 0);
 }
 
+static int is_word_codepoint(uint32_t cp) {
+  switch (word_class(cp)) {
+    case WB_LETTER:
+    case WB_HEBREW:
+    case WB_NUMERIC:
+    case WB_KATAKANA:
+    case WB_EXTEND_NUM_LET:
+    case WB_EXTEND:
+    case WB_ZWJ:
+    case WB_HAN:
+    case WB_HIRAGANA:
+    case WB_SOUTH_EAST_ASIAN:
+    case WB_SOUTH_EAST_ASIAN_MARK:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+/*
+ * outOrigIndexMap[i] is the source code point index of the i-th normalized code point, and
+ * outOrigIndexMap[*outCount] is the source length, so a match can be extended over its trailing marks.
+ */
 static int normalize_to_codepoints(
     const char *input,
     int nInput,
@@ -89,12 +112,10 @@ static int normalize_to_codepoints(
     uint32_t **outCodepoints,
     int **outOrigIndexMap,
     int *outCount) {
-  int cap = 8;
-  if (nInput > 0 && ar_checked_int_sum(nInput, 1, &cap) != SQLITE_OK) {
-    return SQLITE_TOOBIG;
-  }
-  uint32_t *codepoints = ar_malloc_array(cap, sizeof(uint32_t));
-  int *origIndexMap = outOrigIndexMap == NULL ? NULL : ar_malloc_array(cap, sizeof(int));
+  /* No input byte yields more than two code points: the densest presentation form is four letters in three bytes. */
+  sqlite3_uint64 cap = (sqlite3_uint64)(nInput > 0 ? nInput : 0) * 2 + 1;
+  uint32_t *codepoints = sqlite3_malloc64(cap * sizeof(uint32_t));
+  int *origIndexMap = outOrigIndexMap == NULL ? NULL : sqlite3_malloc64(cap * sizeof(int));
   if (codepoints == NULL || (outOrigIndexMap != NULL && origIndexMap == NULL)) {
     sqlite3_free(codepoints);
     sqlite3_free(origIndexMap);
@@ -111,35 +132,16 @@ static int normalize_to_codepoints(
       continue;
     }
     inPos += consumed;
-    cp = normalize_codepoint_with_options(cp, options);
-    if (cp != 0) {
-      if (count >= cap) {
-        int nextCap = 0;
-        int growRc = ar_grow_capacity(cap, count + 1, 8, &nextCap);
-        if (growRc != SQLITE_OK) {
-          sqlite3_free(codepoints);
-          sqlite3_free(origIndexMap);
-          return growRc;
+    uint32_t normalized[PRESENTATION_FORM_MAX_LETTERS];
+    int normalizedCount = normalize_codepoint_expanded(cp, options, normalized);
+    for (int i = 0; i < normalizedCount; i++) {
+      if (options->collapseSeparators && !is_word_codepoint(normalized[i])) {
+        if (count > 0 && codepoints[count - 1] == ' ') {
+          continue;
         }
-        uint32_t *nextCodepoints = ar_realloc_array(codepoints, nextCap, sizeof(uint32_t));
-        if (nextCodepoints == NULL) {
-          sqlite3_free(codepoints);
-          sqlite3_free(origIndexMap);
-          return SQLITE_NOMEM;
-        }
-        codepoints = nextCodepoints;
-        if (origIndexMap != NULL) {
-          int *nextMap = ar_realloc_array(origIndexMap, nextCap, sizeof(int));
-          if (nextMap == NULL) {
-            sqlite3_free(codepoints);
-            sqlite3_free(origIndexMap);
-            return SQLITE_NOMEM;
-          }
-          origIndexMap = nextMap;
-        }
-        cap = nextCap;
+        normalized[i] = ' ';
       }
-      codepoints[count] = cp;
+      codepoints[count] = normalized[i];
       if (origIndexMap != NULL) {
         origIndexMap[count] = origIndex;
       }
@@ -147,12 +149,22 @@ static int normalize_to_codepoints(
     }
     origIndex++;
   }
-  *outCodepoints = codepoints;
-  if (outOrigIndexMap != NULL) {
+  if (origIndexMap != NULL) {
+    origIndexMap[count] = origIndex;
     *outOrigIndexMap = origIndexMap;
   }
+  *outCodepoints = codepoints;
   *outCount = count;
   return SQLITE_OK;
+}
+
+/* Source end of a match ending before normalized index `next`, including marks that follow its last letter. */
+static int normalized_match_end(const int *origIndexMap, const uint32_t *codepoints, int next) {
+  int lastEnd = origIndexMap[next - 1] + 1;
+  if (codepoints[next - 1] == ' ') {
+    return lastEnd;
+  }
+  return origIndexMap[next] > lastEnd ? origIndexMap[next] : lastEnd;
 }
 
 static int find_codepoint_subsequence(
@@ -254,7 +266,7 @@ static void udf_sqlite_tokenizer_ar_find_all_normalized_match_spans_json(sqlite3
       break;
     }
     int startOrig = textOrigIndexMap[pos];
-    int endOrig = textOrigIndexMap[pos + termCount - 1] + 1;
+    int endOrig = normalized_match_end(textOrigIndexMap, textCodepoints, pos + termCount);
     if (emitted > 0) {
       sqlite3_str_appendall(json, ",");
     }
@@ -457,6 +469,27 @@ static int compare_spans_asc(const void *left, const void *right) {
   return 0;
 }
 
+/* Sorts, merges overlaps and drops spans outside [windowStart, windowEnd). Returns the new count. */
+static int merge_visible_spans(SnippetSpan *spans, int spanCount, int windowStart, int windowEnd) {
+  if (spanCount > 1) {
+    qsort(spans, (size_t)spanCount, sizeof(SnippetSpan), compare_spans_asc);
+  }
+  int count = 0;
+  for (int i = 0; i < spanCount; i++) {
+    if (spans[i].end <= windowStart || spans[i].start >= windowEnd || spans[i].end <= spans[i].start) {
+      continue;
+    }
+    if (count > 0 && spans[i].start < spans[count - 1].end) {
+      if (spans[i].end > spans[count - 1].end) {
+        spans[count - 1].end = spans[i].end;
+      }
+      continue;
+    }
+    spans[count++] = spans[i];
+  }
+  return count;
+}
+
 static int spans_overlap_inclusive(int aStart, int aEnd, int bStart, int bEnd) {
   return !(aEnd <= bStart || aStart >= bEnd);
 }
@@ -654,18 +687,6 @@ static int parse_span_token(const char *token, SnippetSpan *outSpan) {
   outSpan->start = start;
   outSpan->end = end;
   return 1;
-}
-
-static int compare_spans_desc(const void *left, const void *right) {
-  const SnippetSpan *a = (const SnippetSpan *)left;
-  const SnippetSpan *b = (const SnippetSpan *)right;
-  if (a->start != b->start) {
-    return (a->start > b->start) ? -1 : 1;
-  }
-  if (a->end != b->end) {
-    return (a->end > b->end) ? -1 : 1;
-  }
-  return 0;
 }
 
 static int ensure_codepoint_capacity(uint32_t **buffer, int *capacity, int required) {
@@ -1009,7 +1030,11 @@ static int parse_json_string_array(const char *json, int nJson, JsonStringArray 
     if (pos < nJson && json[pos] == ']') {
       pos++;
       pos = json_skip_ws(json, nJson, pos);
-      return pos == nJson ? SQLITE_OK : SQLITE_ERROR;
+      if (pos != nJson) {
+        json_string_array_free(outArray);
+        return SQLITE_ERROR;
+      }
+      return SQLITE_OK;
     }
     json_string_array_free(outArray);
     return SQLITE_ERROR;
@@ -1061,31 +1086,28 @@ typedef struct SourceAnalyzedTokenBuffer {
   int order;
   const char *text;
   int nText;
+  int cursorByte;
+  int cursorCodepoint;
   int rc;
 } SourceAnalyzedTokenBuffer;
 
-static int byte_offset_to_codepoint_index(const char *text, int nText, int byteOffset) {
-  if (byteOffset <= 0 || text == NULL || nText <= 0) {
-    return 0;
+/* Tokens arrive in order, so each call resumes from the previous offset. */
+static int source_codepoint_index(SourceAnalyzedTokenBuffer *buffer, int byteOffset) {
+  if (byteOffset < buffer->cursorByte) {
+    buffer->cursorByte = 0;
+    buffer->cursorCodepoint = 0;
   }
-  if (byteOffset > nText) {
-    byteOffset = nText;
-  }
-  int bytePos = 0;
-  int cpIndex = 0;
-  while (bytePos < byteOffset) {
+  while (buffer->cursorByte < byteOffset) {
     int consumed = 0;
     uint32_t cp = 0;
-    if (!utf8_decode(text + bytePos, nText - bytePos, &consumed, &cp) || consumed <= 0) {
-      consumed = 1;
+    if (!utf8_decode(buffer->text + buffer->cursorByte, buffer->nText - buffer->cursorByte, &consumed, &cp)) {
+      buffer->cursorByte++;
+      continue;
     }
-    if (bytePos + consumed > byteOffset) {
-      break;
-    }
-    bytePos += consumed;
-    cpIndex++;
+    buffer->cursorByte += consumed;
+    buffer->cursorCodepoint++;
   }
-  return cpIndex;
+  return buffer->cursorCodepoint;
 }
 
 static void source_analyzed_token_buffer_free(SourceAnalyzedTokenBuffer *buffer) {
@@ -1153,8 +1175,8 @@ static int source_analyzed_token_collect_callback(void *pCtx, int tflags, const 
   if (nToken == EMPTY_TERM_SENTINEL_LEN && memcmp(pToken, EMPTY_TERM_SENTINEL, (size_t)EMPTY_TERM_SENTINEL_LEN) == 0) {
     return SQLITE_OK;
   }
-  int start = byte_offset_to_codepoint_index(buffer->text, buffer->nText, iStart);
-  int end = byte_offset_to_codepoint_index(buffer->text, buffer->nText, iEnd);
+  int start = source_codepoint_index(buffer, iStart);
+  int end = source_codepoint_index(buffer, iEnd);
   return source_analyzed_token_buffer_append(buffer, pToken, nToken, start, end);
 }
 
@@ -1190,8 +1212,9 @@ static int collect_source_analyzed_tokens(const char *text, int nText, SourceAna
   while (bytePos < nText) {
     int consumed = 0;
     uint32_t cp = 0;
-    if (!utf8_decode(text + bytePos, nText - bytePos, &consumed, &cp) || consumed <= 0) {
-      consumed = 1;
+    if (!utf8_decode(text + bytePos, nText - bytePos, &consumed, &cp)) {
+      bytePos++;
+      continue;
     }
     const HonorificExpansion *expansion = find_honorific_expansion(text + bytePos, nText - bytePos);
     if (expansion != NULL) {
@@ -1438,11 +1461,29 @@ static int honorific_expansion_matches_term(
   return matched;
 }
 
+static int is_whole_word_match(const uint32_t *text, int textCount, int start, int end) {
+  return (start == 0 || !is_word_codepoint(text[start - 1])) && (end == textCount || !is_word_codepoint(text[end]));
+}
+
+static void trim_normalized_spaces(uint32_t *codepoints, int *count) {
+  while (*count > 0 && codepoints[*count - 1] == ' ') {
+    (*count)--;
+  }
+  int start = 0;
+  while (start < *count && codepoints[start] == ' ') {
+    start++;
+  }
+  *count -= start;
+  memmove(codepoints, codepoints + start, (size_t)*count * sizeof(uint32_t));
+}
+
 static int collect_normalized_match_spans(
     const char *text,
     int nText,
     const char *term,
     int nTerm,
+    int isPhrase,
+    int wholeWords,
     int limit,
     SnippetSpan **spans,
     int *spanCount,
@@ -1459,6 +1500,7 @@ static int collect_normalized_match_spans(
       .ignoreDigitForms = 1,
       .lowercase = 1,
       .keepWildcards = 0,
+      .collapseSeparators = isPhrase,
   };
 
   uint32_t *textCodepoints = NULL;
@@ -1477,6 +1519,9 @@ static int collect_normalized_match_spans(
     sqlite3_free(textOrigIndexMap);
     return rc;
   }
+  if (isPhrase) {
+    trim_normalized_spaces(termCodepoints, &termCount);
+  }
 
   if (textCount > 0 && termCount > 0 && termCount <= textCount) {
     int cursor = 0;
@@ -1485,7 +1530,12 @@ static int collect_normalized_match_spans(
       if (pos < 0) {
         break;
       }
-      rc = append_snippet_span(spans, spanCount, spanCap, textOrigIndexMap[pos], textOrigIndexMap[pos + termCount - 1] + 1);
+      if (wholeWords && !is_whole_word_match(textCodepoints, textCount, pos, pos + termCount)) {
+        cursor = pos + 1;
+        continue;
+      }
+      rc = append_snippet_span(
+          spans, spanCount, spanCap, textOrigIndexMap[pos], normalized_match_end(textOrigIndexMap, textCodepoints, pos + termCount));
       if (rc != SQLITE_OK) {
         break;
       }
@@ -1558,18 +1608,12 @@ static int select_highlight_spans(SnippetSpan *spans, int spanCount, SnippetSpan
   }
   int pickedCount = 0;
   for (int i = 0; i < spanCount; i++) {
-    int overlaps = 0;
-    for (int j = 0; j < pickedCount; j++) {
-      if (spans_overlap_inclusive(spans[i].start, spans[i].end, picked[j].start, picked[j].end)) {
-        overlaps = 1;
-        break;
-      }
-    }
-    if (!overlaps) {
+    /* Sorted by start and disjoint so far, so only the last one can overlap. */
+    const SnippetSpan *last = pickedCount > 0 ? &picked[pickedCount - 1] : NULL;
+    if (last == NULL || !spans_overlap_inclusive(spans[i].start, spans[i].end, last->start, last->end)) {
       picked[pickedCount++] = spans[i];
     }
   }
-  qsort(picked, (size_t)pickedCount, sizeof(SnippetSpan), compare_spans_asc);
   *outSpans = picked;
   *outCount = pickedCount;
   return SQLITE_OK;
@@ -1633,6 +1677,9 @@ static int normalized_term_exists(
   uint32_t *normalizedTerm = NULL;
   int normalizedTermCount = 0;
   int rc = normalize_to_codepoints(term, nTerm, options, &normalizedTerm, NULL, &normalizedTermCount);
+  if (rc == SQLITE_OK && options->collapseSeparators) {
+    trim_normalized_spaces(normalizedTerm, &normalizedTermCount);
+  }
   if (rc != SQLITE_OK || normalizedTermCount <= 0) {
     sqlite3_free(normalizedTerm);
     return rc;
@@ -1693,6 +1740,7 @@ static void udf_sqlite_tokenizer_ar_matches_normalized(sqlite3_context *context,
       .ignoreDigitForms = 1,
       .lowercase = 1,
       .keepWildcards = 0,
+      .collapseSeparators = (modeKind == 3),
   };
   uint32_t *normalizedText = NULL;
   int normalizedTextCount = 0;
@@ -1927,7 +1975,7 @@ static void udf_sqlite_tokenizer_ar_highlight_normalized_matches(sqlite3_context
       requirementsMet = 0;
     } else {
       int matchCount = 0;
-      rc = collect_normalized_match_spans(text, nText, phrase, nPhrase, limit, &candidates, &candidateCount, &candidateCap, &matchCount);
+      rc = collect_normalized_match_spans(text, nText, phrase, nPhrase, 1, 0, limit, &candidates, &candidateCount, &candidateCap, &matchCount);
       if (rc != SQLITE_OK) {
         sqlite3_free(phrase);
         sqlite3_free(candidates);
@@ -1947,7 +1995,7 @@ static void udf_sqlite_tokenizer_ar_highlight_normalized_matches(sqlite3_context
       validTerms++;
       int matchCount = 0;
       rc = collect_normalized_match_spans(
-          text, nText, terms.items[i], terms.lens[i], limit, &candidates, &candidateCount, &candidateCap, &matchCount);
+          text, nText, terms.items[i], terms.lens[i], 0, 0, limit, &candidates, &candidateCount, &candidateCap, &matchCount);
       if (rc != SQLITE_OK) {
         sqlite3_free(candidates);
         json_string_array_free(&terms);
@@ -2044,6 +2092,7 @@ static void udf_sqlite_tokenizer_ar_highlight_analyzed_matches(sqlite3_context *
   int candidateCap = 0;
   int requirementsMet = 0;
   rc = collect_analyzed_match_spans(text, nText, &terms, mode, limit, &candidates, &candidateCount, &candidateCap, &requirementsMet);
+  int analyzedTermCount = terms.count;
   json_string_array_free(&terms);
   if (rc == SQLITE_MISUSE) {
     sqlite3_free(candidates);
@@ -2094,7 +2143,7 @@ static void udf_sqlite_tokenizer_ar_highlight_analyzed_matches(sqlite3_context *
         rc = join_json_terms_with_space(&rawTerms, &phrase, &nPhrase);
       }
       if (rc == SQLITE_OK && phrase != NULL && nPhrase > 0) {
-        rc = collect_normalized_match_spans(text, nText, phrase, nPhrase, limit, &candidates, &candidateCount, &candidateCap, &rawMatches);
+        rc = collect_normalized_match_spans(text, nText, phrase, nPhrase, 1, 1, limit, &candidates, &candidateCount, &candidateCap, &rawMatches);
       }
       sqlite3_free(phrase);
     } else if (strcmp(mode, "any") == 0 || strcmp(mode, "all") == 0) {
@@ -2104,7 +2153,7 @@ static void udf_sqlite_tokenizer_ar_highlight_analyzed_matches(sqlite3_context *
         }
         int termMatches = 0;
         rc = collect_normalized_match_spans(
-            text, nText, rawTerms.items[i], rawTerms.lens[i], limit, &candidates, &candidateCount, &candidateCap, &termMatches);
+            text, nText, rawTerms.items[i], rawTerms.lens[i], 0, 1, limit, &candidates, &candidateCount, &candidateCap, &termMatches);
         rawMatches += termMatches;
       }
     } else {
@@ -2121,7 +2170,7 @@ static void udf_sqlite_tokenizer_ar_highlight_analyzed_matches(sqlite3_context *
       sqlite3_result_error_nomem(context);
       return;
     }
-    if (rawMatches > 0) {
+    if (rawMatches > 0 && (analyzedTermCount == 0 || strcmp(mode, "any") == 0)) {
       requirementsMet = 1;
     }
   }
@@ -2284,10 +2333,9 @@ static void udf_sqlite_tokenizer_ar_render_snippet_with_highlights(sqlite3_conte
     sqlite3_free(copy);
   }
 
-  if (spanCount > 0) {
-    qsort(spans, (size_t)spanCount, sizeof(SnippetSpan), compare_spans_desc);
-  }
-  for (int i = 0; i < spanCount; i++) {
+  spanCount = merge_visible_spans(spans, spanCount, start, start + snippetLen);
+  /* From the end, so earlier offsets stay valid. */
+  for (int i = spanCount - 1; i >= 0; i--) {
     int relStart = spans[i].start - start;
     if (relStart < 0) {
       relStart = 0;

@@ -18,6 +18,15 @@ On 2026-06-07, Lucene `9.9.0` and `10.4.0` were source-diffed for the ArabicAnal
 
 The Arabic stopword list distributed by Lucene is credited in the source file as created by Jacques Savoy and distributed under a BSD license. The generated C header `tokenizer/src/arabic_stopwords_99.h` is derived from that list.
 
+## Unicode Character Database
+
+- Project: Unicode Character Database 12.1 and Unicode Emoji 12.0 data files
+- Copyright: © Unicode, Inc.
+- License: Unicode License (https://www.unicode.org/license.txt)
+- Source: https://www.unicode.org/Public/12.1.0/ucd/
+
+`tokenizer/src/token_utils/unicode_tables.h` is generated from these files by `scripts/generate_unicode_tables.py`.
+
 ## SQLite
 
 The unmodified SQLite headers in `vendor/sqlite/` are used for desktop extension and Python wheel builds. Their source archive and hashes are recorded in [`vendor/sqlite/README.md`](vendor/sqlite/README.md). The Python wheels include the extension, not a SQLite runtime.

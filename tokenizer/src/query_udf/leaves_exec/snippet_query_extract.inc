@@ -103,13 +103,7 @@ static int snippet_query_string_list_append_unique(SnippetQueryStringList *list,
 }
 
 static int snippet_query_is_token_codepoint(uint32_t cp) {
-  if ((cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) {
-    return 1;
-  }
-  if ((cp >= 0x0621 && cp <= 0x064A) || (cp >= 0x0660 && cp <= 0x0669) || (cp >= 0x06F0 && cp <= 0x06F9)) {
-    return 1;
-  }
-  return 0;
+  return cp != '_' && is_word_codepoint(cp);
 }
 
 static int snippet_query_is_digit_codepoint(uint32_t cp) {
@@ -370,28 +364,22 @@ static int snippet_query_collect_from_query_recursive(
   if (query == NULL || nQuery <= 0) {
     return SQLITE_OK;
   }
-  if (depth > 16) {
+  if (depth > QUERY_AST_MAX_DEPTH) {
     return SQLITE_ERROR;
   }
-  ParsedSimpleAstClause clauseA;
-  ParsedSimpleAstClause clauseB;
+  ParsedSimpleAstClause *clauses = ar_malloc_array(2, sizeof(ParsedSimpleAstClause));
+  if (clauses == NULL) {
+    return SQLITE_NOMEM;
+  }
   int clauseCount = 0;
-  if (!parse_simple_query_ast_clauses(query, nQuery, &clauseA, &clauseB, &clauseCount)) {
-    return SQLITE_ERROR;
-  }
-  if (clauseCount >= 1) {
-    int rc = snippet_query_collect_from_clause_recursive(&clauseA, termOut, phraseOut, depth + 1);
-    if (rc != SQLITE_OK) {
-      return rc;
+  int rc = parse_simple_query_ast_clauses(query, nQuery, &clauses[0], &clauses[1], &clauseCount) ? SQLITE_OK : SQLITE_ERROR;
+  for (int i = 0; rc == SQLITE_OK && i < clauseCount; i++) {
+    if (!token_equals_ascii_ci(clauses[i].occur, clauses[i].nOccur, "MUST_NOT")) {
+      rc = snippet_query_collect_from_clause_recursive(&clauses[i], termOut, phraseOut, depth + 1);
     }
   }
-  if (clauseCount >= 2) {
-    int rc = snippet_query_collect_from_clause_recursive(&clauseB, termOut, phraseOut, depth + 1);
-    if (rc != SQLITE_OK) {
-      return rc;
-    }
-  }
-  return SQLITE_OK;
+  sqlite3_free(clauses);
+  return rc;
 }
 
 static int snippet_query_collect_from_clause_recursive(
@@ -402,7 +390,7 @@ static int snippet_query_collect_from_clause_recursive(
   if (clause == NULL) {
     return SQLITE_OK;
   }
-  if (depth > 16) {
+  if (depth > QUERY_AST_MAX_DEPTH) {
     return SQLITE_ERROR;
   }
 
@@ -659,7 +647,7 @@ static int snippet_query_find_all_spans(
       break;
     }
     int startOrig = textOrigIndexMap[pos];
-    int endOrig = textOrigIndexMap[pos + termCount - 1] + 1;
+    int endOrig = normalized_match_end(textOrigIndexMap, textCodepoints, pos + termCount);
     if (endOrig > startOrig) {
       if (count >= cap) {
         int required = 0;
@@ -955,11 +943,11 @@ static int snippet_query_render(
       return SQLITE_NOMEM;
     }
     memcpy(sortedSpans, spans, (size_t)spanCount * sizeof(SnippetSpan));
-    qsort(sortedSpans, (size_t)spanCount, sizeof(SnippetSpan), compare_spans_desc);
+    spanCount = merge_visible_spans(sortedSpans, spanCount, s, e);
   }
 
   int rc = SQLITE_OK;
-  for (int i = 0; i < spanCount; i++) {
+  for (int i = spanCount - 1; i >= 0; i--) {
     int relStart = sortedSpans[i].start - s;
     int relEnd = sortedSpans[i].end - s;
     if (relStart < 0) {

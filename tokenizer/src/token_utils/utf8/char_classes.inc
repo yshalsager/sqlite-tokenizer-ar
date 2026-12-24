@@ -73,3 +73,59 @@ static int normalize_codepoints_stage2(uint32_t *codepoints, int len) {
 static int is_digit_codepoint(uint32_t cp) {
   return (cp >= '0' && cp <= '9') || (cp >= 0x0660 && cp <= 0x0669) || (cp >= 0x06F0 && cp <= 0x06F9);
 }
+
+/* Marks and invisible characters that vary between spellings of the same word. */
+static int is_ignorable_mark(uint32_t cp) {
+  if (cp < 0x0600) {
+    return cp == 0x00AD;
+  }
+  if (cp < 0x0700) {
+    return (cp >= 0x064B && cp <= 0x065F) || cp == 0x0640 || cp == 0x0670 || (cp >= 0x06D6 && cp <= 0x06ED) ||
+           (cp >= 0x0610 && cp <= 0x061A) || cp == 0x061C;
+  }
+  return (cp >= 0x08D3 && cp <= 0x08FF && cp != 0x08E2) || (cp >= 0x200B && cp <= 0x200F) || (cp >= 0x202A && cp <= 0x202E) ||
+         (cp >= 0x2060 && cp <= 0x2069) || cp == 0xFEFF;
+}
+
+static uint32_t unify_letter_variant(uint32_t cp) {
+  switch (cp) {
+    case 0x0671: /* alef wasla */
+      return 0x0627;
+    case 0x06CC: /* Farsi yeh */
+      return 0x064A;
+    case 0x06A9: /* keheh */
+      return 0x0643;
+    default:
+      return cp;
+  }
+}
+
+/* Writes the ordinary letters a presentation form stands for, or `cp` itself. Returns how many were written. */
+static int expand_presentation_form(uint32_t cp, uint32_t out[PRESENTATION_FORM_MAX_LETTERS]) {
+  if (cp >= 0xFB50 && cp <= 0xFEFF) {
+    int low = 0;
+    int high = (int)(sizeof(kPresentationForms) / sizeof(kPresentationForms[0])) - 1;
+    while (low <= high) {
+      int mid = (low + high) / 2;
+      if (cp < kPresentationForms[mid].form) {
+        high = mid - 1;
+      } else if (cp > kPresentationForms[mid].form) {
+        low = mid + 1;
+      } else {
+        int count = 0;
+        while (count < PRESENTATION_FORM_MAX_LETTERS && kPresentationForms[mid].letters[count] != 0) {
+          out[count] = kPresentationForms[mid].letters[count];
+          count++;
+        }
+        return count;
+      }
+    }
+  }
+  out[0] = cp;
+  return 1;
+}
+
+static int is_presentation_form(uint32_t cp) {
+  uint32_t letters[PRESENTATION_FORM_MAX_LETTERS];
+  return expand_presentation_form(cp, letters) != 1 || letters[0] != cp;
+}

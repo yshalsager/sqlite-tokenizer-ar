@@ -117,11 +117,14 @@ static int plan_query_compile_phrase(
   ExecutePhraseTerm *terms = NULL;
   int termCount = 0;
   int rc = execute_query_collect_phrase_terms_with_tokenizer(plan->tokenizer, view.text, view.nText, &terms, &termCount);
+  if (rc == SQLITE_OK && termCount == 0) {
+    return SQLITE_OK;
+  }
   if (rc == SQLITE_OK) {
-    rc = execute_query_build_phrase_compiled(terms, termCount, view.slop, compiledOut, nCompiledOut);
+    rc = execute_query_build_phrase_compiled(plan->tokenizer, terms, termCount, view.slop, compiledOut, nCompiledOut);
   }
   execute_query_free_phrase_terms(terms, termCount);
-  if (rc == SQLITE_OK) {
+  if (rc == SQLITE_OK && *compiledOut != NULL) {
     rc = execute_query_unwrap_outer_parens(compiledOut, nCompiledOut);
   }
   return rc;
@@ -159,9 +162,18 @@ static int plan_query_compile_token(
     if (!plan->options.allowFuzzy) {
       return SQLITE_ERROR;
     }
+    AnalyzeTermsBuffer terms;
+    memset(&terms, 0, sizeof(terms));
     char *normalized = NULL;
     int nNormalized = 0;
-    int rc = plan_query_normalize_pattern(plan, fuzzyBase, nFuzzyBase, &normalized, &nNormalized);
+    int rc = arabic_tokenize(
+        (Fts5Tokenizer *)plan->tokenizer, &terms, FTS5_TOKENIZE_QUERY, fuzzyBase, nFuzzyBase, analyze_collect_token);
+    if (rc == SQLITE_OK) {
+      const char *indexed = terms.count == 1 ? terms.terms[0] : fuzzyBase;
+      int nIndexed = terms.count == 1 ? terms.termLens[0] : nFuzzyBase;
+      rc = plan_query_normalize_pattern(plan, indexed, nIndexed, &normalized, &nNormalized);
+    }
+    analyze_terms_buffer_free(&terms);
     if (rc == SQLITE_OK) {
       rc = plan_query_append_expansion(
           plan, "fuzzy", normalized, nNormalized, plan->options.fuzzyMax, edits, compiledOut, nCompiledOut);
@@ -212,10 +224,7 @@ static int plan_query_compile_token(
       char *compiled = NULL;
       int nCompiled = 0;
       int compiledCap = 0;
-      rc = execute_query_append_match_term(&compiled, &nCompiled, &compiledCap, normalized, nNormalized - 1);
-      if (rc == SQLITE_OK) {
-        rc = json_builder_append_char(&compiled, &nCompiled, &compiledCap, '*');
-      }
+      rc = execute_query_append_prefix_term(plan->tokenizer, &compiled, &nCompiled, &compiledCap, normalized, nNormalized - 1);
       sqlite3_free(normalized);
       if (rc != SQLITE_OK) {
         sqlite3_free(compiled);
@@ -243,7 +252,7 @@ static int plan_query_compile_token(
     return rc;
   }
   if (analyzedCount == 0) {
-    return execute_query_build_unwrapped_single_term_expression("__nohit__", 9, compiledOut, nCompiledOut);
+    return SQLITE_OK;
   }
   return execute_query_build_unwrapped_single_term_expression(base, nBase, compiledOut, nCompiledOut);
 }
@@ -264,7 +273,7 @@ static int plan_query_compile_leaf(
 }
 
 static int plan_query_compile_query(
-    PlanQueryContext *plan, const char *query, int nQuery, int runtimeFieldKind, char **compiledOut, int *nCompiledOut, int depth) {
-  return execute_query_compile_ast_expression(
-      query, nQuery, runtimeFieldKind, plan_query_compile_leaf, plan, SQLITE_NOTFOUND, depth, compiledOut, nCompiledOut);
+    PlanQueryContext *plan, const char *query, int nQuery, int runtimeFieldKind, char **compiledOut, int *nCompiledOut) {
+  return execute_query_compile_query_expression(
+      query, nQuery, runtimeFieldKind, plan_query_compile_leaf, plan, SQLITE_NOTFOUND, compiledOut, nCompiledOut);
 }

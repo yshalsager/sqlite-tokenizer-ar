@@ -1,3 +1,39 @@
+/* Rewrites spelling variants that Lucene's ArabicNormalizer keeps apart. */
+static int normalize_extended(const uint32_t *in, int len, uint32_t *out) {
+  int outLen = 0;
+  for (int i = 0; i < len; i++) {
+    uint32_t letters[PRESENTATION_FORM_MAX_LETTERS];
+    int count = expand_presentation_form(in[i], letters);
+    for (int j = 0; j < count; j++) {
+      if (!is_ignorable_mark(letters[j])) {
+        out[outLen++] = unify_letter_variant(letters[j]);
+      }
+    }
+  }
+  return outLen;
+}
+
+static int emit_analyzed_query(
+    void *pCtx,
+    const char *pText,
+    int nText,
+    int (*xToken)(void *pCtx, int tflags, const char *pToken, int nToken, int iStart, int iEnd)) {
+  int start = ANALYZED_QUERY_PREFIX_LEN;
+  for (int i = start; i <= nText; i++) {
+    if (i < nText && pText[i] != ' ') {
+      continue;
+    }
+    if (i > start) {
+      int rc = xToken(pCtx, 0, pText + start, i - start, start, i);
+      if (rc != SQLITE_OK) {
+        return rc;
+      }
+    }
+    start = i + 1;
+  }
+  return SQLITE_OK;
+}
+
 static int arabic_tokenize_scan(
     ArabicTokenizer *tokenizer,
     void *pCtx,
@@ -10,7 +46,8 @@ static int arabic_tokenize_scan(
   WordScanner scanner;
   scanner.text = pText;
   scanner.nText = nText;
-  uint32_t *codepoints = scanner.codepoints;
+  uint32_t expanded[TOKEN_MAX_UTF16_UNITS * PRESENTATION_FORM_MAX_LETTERS];
+  uint32_t *codepoints = tokenizer->extendedNormalization ? expanded : scanner.codepoints;
   char term[TOKEN_MAX_UTF8_BYTES];
 
   int idx = 0;
@@ -32,7 +69,10 @@ static int arabic_tokenize_scan(
     int position = logicalPosition++;
     int len = cursor.count;
     for (int i = 0; i < len; i++) {
-      codepoints[i] = fold_codepoint_stage1(codepoints[i]);
+      scanner.codepoints[i] = fold_codepoint_stage1(scanner.codepoints[i]);
+    }
+    if (tokenizer->extendedNormalization) {
+      len = normalize_extended(scanner.codepoints, len, expanded);
     }
     int termLen = codepoints_to_utf8(codepoints, len, term, (int)sizeof(term));
     if (is_stopword(tokenizer, term, termLen)) {
@@ -76,11 +116,15 @@ static int arabic_tokenize(
     int nText,
     int (*xToken)(void *pCtx, int tflags, const char *pToken, int nToken, int iStart, int iEnd)) {
   ArabicTokenizer *tokenizer = (ArabicTokenizer *)pTokenizer;
+  if ((flags & FTS5_TOKENIZE_QUERY) != 0 && nText > ANALYZED_QUERY_PREFIX_LEN &&
+      memcmp(pText, ANALYZED_QUERY_PREFIX, ANALYZED_QUERY_PREFIX_LEN) == 0) {
+    return emit_analyzed_query(pCtx, pText, nText, xToken);
+  }
   char *expandedText = NULL;
   const char *scanText = pText;
   int scanLen = nText;
 
-  if (tokenizer != NULL && tokenizer->enableHonorificExpansions) {
+  if (tokenizer->enableHonorificExpansions) {
     int rc = expand_honorific_phrases(pText, nText, &expandedText, &scanLen);
     if (rc != SQLITE_OK) {
       return rc;

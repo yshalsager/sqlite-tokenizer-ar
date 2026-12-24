@@ -62,6 +62,8 @@ static int arabic_create(void *ctx, const char **argv, int argc, Fts5Tokenizer *
       tokenizer->hasCustomStopwords = 1;
     } else if (strcmp(arg, "honorific_expansions") == 0) {
       tokenizer->enableHonorificExpansions = 1;
+    } else if (strcmp(arg, "extended_normalization") == 0) {
+      tokenizer->extendedNormalization = 1;
     } else {
       arabic_free_tokenizer_data(tokenizer);
       sqlite3_free(tokenizer);

@@ -1,0 +1,188 @@
+import json
+import sqlite3
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+EXTENSION = ROOT / 'tokenizer/build/sqlite_tokenizer_ar.so'
+SCHEMA = ROOT / 'ingester/sql/001_canonical_schema.sql'
+
+
+def connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(':memory:')
+    conn.enable_load_extension(True)
+    conn.load_extension(str(EXTENSION))
+    return conn
+
+
+def corpus(pages: list[str], titles: list[str] = ()) -> sqlite3.Connection:
+    conn = connect()
+    conn.executescript(SCHEMA.read_text())
+    for table, column, doc_map, store, texts in (
+        ('page_fts', 'body', 'page_doc_map(rowid,book_id,page_id)', 'page_content_store', pages),
+        ('title_fts', 'title', 'title_doc_map(rowid,book_id,title_id)', 'title_content_store', titles),
+    ):
+        for rowid, text in enumerate(texts, 1):
+            conn.execute(f'INSERT INTO {doc_map} VALUES (?,?,?)', (rowid, rowid, rowid))
+            conn.execute(f'INSERT INTO {table}(rowid,{column}) VALUES (?,?)', (rowid, text))
+            conn.execute(f'INSERT INTO {store} VALUES (?,?)', (rowid, text))
+    return conn
+
+
+def search(conn: sqlite3.Connection, query: str, field: str = 'page', limit: int = 50) -> list[int]:
+    row = conn.execute('SELECT sqlite_tokenizer_ar_execute_query_json(?,?,?,?)', (query, field, limit, '{}')).fetchone()
+    return sorted(hit['item_id'] for hit in json.loads(row[0])['hits'])
+
+
+def scalar(conn: sqlite3.Connection, sql: str, *args):
+    return conn.execute(sql, args).fetchone()[0]
+
+
+class ExecuteQueryTest(unittest.TestCase):
+    def check(self, pages, cases):
+        conn = corpus(pages)
+        for query, expected in cases.items():
+            with self.subTest(query=query):
+                self.assertEqual(search(conn, query), expected)
+
+    def test_analyzed_phrases_are_not_analyzed_again(self):
+        self.check(
+            ['بر الوالدين واجب', 'صلى الله عليه وسلم', 'الوالد والولد', 'كتاب'],
+            {'"بر الوالدين"': [1], '"الله"': [2], '"صلى الله"': [2], '"الوالد"': [1, 3]},
+        )
+
+    def test_stopword_operands_are_dropped(self):
+        self.check(
+            ['كتاب في الفقه', 'قلم'],
+            {'في AND كتاب': [1], 'كتاب AND في': [1], 'في OR قلم': [2], 'في': [], 'في AND من': []},
+        )
+
+    def test_boolean_shapes(self):
+        self.check(
+            ['alpha beta', 'alpha', 'beta', 'alphabet beta', 'gamma'],
+            {
+                '+alpha beta': [1, 2],
+                'alph* AND beta': [1, 4],
+                'alpha OR (bet* AND alphabet)': [1, 2, 4],
+                'gam?a': [5],
+                'ALPH*': [1, 2, 4],
+            },
+        )
+
+    def test_signs_apply_to_the_whole_query(self):
+        self.check(
+            ['alpha beta gamma', 'alpha', 'beta delta', 'alpha beta', 'gamma'],
+            {
+                '+alpha +beta +gamma': [1],
+                '+alpha +beta -gamma': [4],
+                '+alpha beta -gamma': [2, 4],
+                'alpha beta -gamma': [2, 3, 4],
+                'delta beta +gamma': [1, 5],
+                '+alpha +beta delta': [1, 4],
+                'alpha -gamma -beta': [2],
+                '-alpha -beta -gamma': [],
+                '+(alpha gamma) + beta - "beta gamma"': [4],
+            },
+        )
+
+    def test_phrases_respect_gaps(self):
+        self.check(
+            ['كتاب في الفقه', 'كتاب الفقه', 'كتاب جديد الفقه', 'الفقه كتاب'],
+            {'"كتاب الفقه"': [2], '"كتاب في الفقه"': [1, 3], '"كتاب الفقه"~1': [1, 2, 3]},
+        )
+
+    def test_many_words(self):
+        words = [f'word{i}' for i in range(25)]
+        self.check([' '.join(words), 'word7', 'other'], {' '.join(words): [1, 2], ' AND '.join(words): [1]})
+
+    def test_wildcard_brackets_are_literal(self):
+        self.check(['abc', 'bbc'], {'[ab]b?': []})
+
+    def test_vocalised_wildcard(self):
+        self.check(['كتاب', 'قلم'], {'كِتَ*': [1], 'أ*': []})
+
+
+class HighlightTest(unittest.TestCase):
+    def setUp(self):
+        self.conn = connect()
+
+    def spans(self, text, term):
+        sql = 'SELECT sqlite_tokenizer_ar_find_all_normalized_match_spans_json(?,?)'
+        found = json.loads(scalar(self.conn, sql, text, term))
+        return [text[span['start'] : span['end']] for span in found]
+
+    def matches(self, text, terms, mode):
+        sql = 'SELECT sqlite_tokenizer_ar_matches_normalized(?,?,?)'
+        return scalar(self.conn, sql, text, json.dumps(terms), mode)
+
+    def test_span_covers_trailing_marks(self):
+        self.assertEqual(self.spans('قال كِتَابٌ آخر', 'كتاب'), ['كِتَابٌ'])
+
+    def test_phrase_ignores_separators(self):
+        for text in ('بر  الوالدين', 'بر، الوالدين', 'بر\nالوالدين', 'برّ «الوالدين»'):
+            with self.subTest(text=text):
+                self.assertEqual(self.matches(text, ['بر', 'الوالدين'], 'phrase'), 1)
+
+    def test_spelling_variants(self):
+        for text in ('هٰذا', 'ٱلكتاب هذا', 'ﻫﺬﺍ', 'ه\u200fذا'):
+            with self.subTest(text=text):
+                self.assertEqual(self.matches(text, ['هذا'], 'any'), 1)
+        self.assertEqual(self.matches('کتابی', ['كتابي'], 'any'), 1)
+
+    def highlight(self, text, terms, mode, raw_terms=None):
+        sql = "SELECT sqlite_tokenizer_ar_highlight_analyzed_matches(?,?,?,'[',']',50,?)"
+        return scalar(self.conn, sql, text, json.dumps(terms), mode, json.dumps(raw_terms) if raw_terms else None)
+
+    def test_raw_terms_do_not_bypass_all(self):
+        self.assertIs(self.highlight('قال فيها', ['قلم'], 'all', ['فيها']), None)
+
+    def test_raw_terms_match_whole_words(self):
+        self.assertEqual(self.highlight('فيل في الفيلم', ['فيل'], 'all', ['في']), '[فيل] [في] الفيلم')
+
+    def test_overlapping_spans_render_once(self):
+        sql = 'SELECT sqlite_tokenizer_ar_render_snippet_with_highlights(?,?,?,?)'
+        self.assertEqual(scalar(self.conn, sql, 'abcdefghij', 2, 8, '3:5;4:6;0:1;9:10'), '…c[[def]]gh…')
+
+    def test_highlight_is_linear(self):
+        started = time.perf_counter()
+        self.highlight('كتاب الفقه الكبير ' * 20000, ['كتاب'], 'any')
+        self.assertLess(time.perf_counter() - started, 2)
+
+    def test_invalid_json_is_rejected(self):
+        with self.assertRaisesRegex(sqlite3.OperationalError, 'invalid terms_json'):
+            sql = "SELECT sqlite_tokenizer_ar_find_all_analyzed_match_spans_json('كتاب', '[\"كتاب\"] x', 'any')"
+            scalar(self.conn, sql)
+
+
+class ExtendedNormalizationTest(unittest.TestCase):
+    def index(self, options, text):
+        conn = connect()
+        conn.execute(f"CREATE VIRTUAL TABLE f USING fts5(t, tokenize='sqlite_tokenizer_ar {options}')")
+        conn.execute('INSERT INTO f VALUES (?)', (text,))
+        return conn
+
+    def hits(self, options, text, query):
+        return scalar(self.index(options, text), 'SELECT count(*) FROM f WHERE f MATCH ?', f'"{query}"')
+
+    def test_variants_match_only_when_enabled(self):
+        for text, query in (
+            ('ٱلكتٰب', 'الكتب'),
+            ('ﻋﻠﻢ ﺍﻟﺤﺪﻳﺚ', 'علم الحديث'),
+            ('کتابی', 'كتابي'),
+            ('كت\u00adاب', 'كتاب'),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.hits('', text, query), 0)
+                self.assertEqual(self.hits('extended_normalization', text, query), 1)
+
+    def test_stopwords_with_marks(self):
+        self.assertEqual(self.hits('extended_normalization', 'هٰذا', 'هٰذا'), 0)
+
+    def test_longest_token_of_ligatures(self):
+        text = 'ﷲ' * 255
+        self.assertEqual(self.hits('extended_normalization', text, text), 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

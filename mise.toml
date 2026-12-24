@@ -19,7 +19,11 @@ depends = ['tokenizer:build', 'query:build']
 [tasks.test]
 description = 'Run the public smoke test lane'
 depends = ['sqlite:check', 'tokenizer:test', 'query:public-test']
-run = 'python -m unittest discover -s tests -p test_sqlite_update.py'
+run = '''
+set -eu
+python -m unittest discover -s tests -p test_sqlite_update.py
+python -W ignore::ResourceWarning tests/test_search_quality.py
+'''
 
 [tasks.'sqlite:update']
 description = 'Refresh headers and provenance from the pinned SQLite release'

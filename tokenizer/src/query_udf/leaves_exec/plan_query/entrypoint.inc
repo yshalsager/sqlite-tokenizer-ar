@@ -221,13 +221,13 @@ static void udf_sqlite_tokenizer_ar_plan_query_json(sqlite3_context *context, in
     plan.field = "page";
     plan.nField = 4;
     plan.expansionId = 0;
-    rc = plan_query_compile_query(&plan, query, nQuery, 1, &pageCompiled, &nPageCompiled, 0);
+    rc = plan_query_compile_query(&plan, query, nQuery, 1, &pageCompiled, &nPageCompiled);
   }
   if (unsupported == NULL && rc == SQLITE_OK && (requestedFieldKind == 2 || requestedFieldKind == 3)) {
     plan.field = "title";
     plan.nField = 5;
     plan.expansionId = 0;
-    rc = plan_query_compile_query(&plan, query, nQuery, 2, &titleCompiled, &nTitleCompiled, 0);
+    rc = plan_query_compile_query(&plan, query, nQuery, 2, &titleCompiled, &nTitleCompiled);
   }
 
   char *verifyJson = NULL;

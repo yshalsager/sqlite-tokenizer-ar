@@ -50,6 +50,9 @@ from sqlite_query_compat import (
 )
 
 
+ANALYZED_QUERY_PREFIX = '\ue001'
+
+
 def to_float32_reference(value: float) -> float:
     return struct.unpack('f', struct.pack('f', float(value)))[0]
 
@@ -58,6 +61,13 @@ def quote_match_term_reference(value: str) -> str:
     if value == '':
         return '"__empty__"'
     return '"' + value.replace('"', '""') + '"'
+
+
+def quote_analyzed_terms_reference(conn: sqlite3.Connection, terms: list[str]) -> str:
+    joined = ' '.join(terms)
+    if analyze_text_with_udf(conn, joined) == terms:
+        return quote_match_term_reference(joined)
+    return quote_match_term_reference(ANALYZED_QUERY_PREFIX + joined)
 
 
 def vocab_table_name_reference(fts_table: str) -> str:
@@ -405,14 +415,14 @@ def extract_boosted_phrase_expressions_for_field_reference(
             out.append((quote_match_term_reference('__nohit__'), boost))
             continue
         if len(terms) == 1:
-            out.append((quote_match_term_reference(terms[0]), boost))
+            out.append((quote_analyzed_terms_reference(conn, terms[:1]), boost))
             continue
         implicit_slop = max(0, rel_positions[-1] - (len(terms) - 1))
         effective_slop = explicit_slop + implicit_slop
         if effective_slop <= 0:
-            out.append((quote_match_term_reference(' '.join(terms)), boost))
+            out.append((quote_analyzed_terms_reference(conn, terms), boost))
             continue
-        out.append((f"NEAR({' '.join(quote_match_term_reference(term) for term in terms)}, {effective_slop})", boost))
+        out.append((f"NEAR({' '.join(quote_analyzed_terms_reference(conn, [term]) for term in terms)}, {effective_slop})", boost))
     for inner_query in scoped_inners:
         out.extend(extract_boosted_phrase_expressions_for_field_reference(conn, inner_query, runtime_field))
     return out
@@ -737,21 +747,24 @@ def compile_token_expression_reference(
         if not expanded:
             return quote_match_term_reference('__nohit__')
         if len(expanded) == 1:
-            return quote_match_term_reference(expanded[0])
-        return '(' + ' OR '.join(quote_match_term_reference(term) for term in expanded) + ')'
+            return quote_analyzed_terms_reference(conn, expanded[:1])
+        return '(' + ' OR '.join(quote_analyzed_terms_reference(conn, [term]) for term in expanded) + ')'
 
     fuzzy_parts = parse_fuzzy_token_with_udf(conn, raw_token)
     if fuzzy_parts is not None:
         if not options.allow_fuzzy_search:
             raise SearchCompileError('fuzzy search is disabled by policy')
         base, edits = fuzzy_parts
+        analyzed_base = analyze_text_with_udf(conn, base)
+        if len(analyzed_base) == 1:
+            base = analyzed_base[0]
         normalized_base = normalize_query_text_reference(conn, base, options)
         expanded = expand_fuzzy_terms_reference(conn, fts_table, normalized_base, edits, options.fuzzy_max_expansions)
         if not expanded:
             return quote_match_term_reference('__nohit__')
         if len(expanded) == 1:
-            return quote_match_term_reference(expanded[0])
-        return '(' + ' OR '.join(quote_match_term_reference(term) for term in expanded) + ')'
+            return quote_analyzed_terms_reference(conn, expanded[:1])
+        return '(' + ' OR '.join(quote_analyzed_terms_reference(conn, [term]) for term in expanded) + ')'
 
     if raw_token.endswith('*') and len(raw_token) > 1:
         if not options.allow_prefix_search:
@@ -780,12 +793,12 @@ def build_execution_plan_reference(
             if len(terms) == 0:
                 return quote_match_term_reference('__nohit__')
             if len(terms) == 1:
-                return quote_match_term_reference(terms[0])
+                return quote_analyzed_terms_reference(conn, terms[:1])
             implicit_slop = max(0, rel_positions[-1] - (len(terms) - 1))
             effective_slop = max(0, int(explicit_slop)) + implicit_slop
             if effective_slop <= 0:
-                return quote_match_term_reference(' '.join(terms))
-            return f"NEAR({' '.join(quote_match_term_reference(term) for term in terms)}, {effective_slop})"
+                return quote_analyzed_terms_reference(conn, terms)
+            return f"NEAR({' '.join(quote_analyzed_terms_reference(conn, [term]) for term in terms)}, {effective_slop})"
 
         if kind == 'phrase':
             return compile_phrase_operand(value, 0)

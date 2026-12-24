@@ -196,7 +196,7 @@ def main() -> None:
             conn,
             "SELECT sqlite_tokenizer_ar_plan_query_json(?, ?, ?)",
             ('"﵀ سنة ١٤٤٥ سنة"', 'page', '{"tokenizer_args":["honorific_expansions"]}'),
-            '{"match_template":{"page":"(\\"رحم له سن 1445 سن\\")"},"verify":[{"mode":"phrase","raw_terms":["﵀","سنة","١٤٤٥","سنة"]}],"expand":[],"unsupported":[]}',
+            '{"match_template":{"page":"(\\"\ue001رحم له سن 1445 سن\\")"},"verify":[{"mode":"phrase","raw_terms":["﵀","سنة","١٤٤٥","سنة"]}],"expand":[],"unsupported":[]}',
             'query plan expands the honorific and preserves raw phrase terms',
         )
         assert_value(

@@ -1,7 +1,3 @@
-static int is_arabic_diacritic_strict(uint32_t cp) {
-  return (cp >= 0x064B && cp <= 0x065F) || (cp >= 0x06D6 && cp <= 0x06ED);
-}
-
 static uint32_t normalize_codepoint_with_options(uint32_t cp, const NormalizeOptions *options) {
   if (options->keepWildcards && (cp == '*' || cp == '?')) {
     return cp;
@@ -9,7 +5,7 @@ static uint32_t normalize_codepoint_with_options(uint32_t cp, const NormalizeOpt
   if (options->lowercase && cp >= 'A' && cp <= 'Z') {
     cp += 32;
   }
-  if (options->ignoreDiacritics && (cp == 0x0640 || is_arabic_diacritic_strict(cp))) {
+  if (options->ignoreDiacritics && is_ignorable_mark(cp)) {
     return 0;
   }
   if (options->ignoreHamzaForms && (cp == 0x0622 || cp == 0x0623 || cp == 0x0625)) {
@@ -22,6 +18,7 @@ static uint32_t normalize_codepoint_with_options(uint32_t cp, const NormalizeOpt
     if (cp == 0x0629) {
       return 0x0647;
     }
+    cp = unify_letter_variant(cp);
   }
   if (options->ignoreDigitForms) {
     if (cp >= 0x0660 && cp <= 0x0669) {
@@ -32,6 +29,20 @@ static uint32_t normalize_codepoint_with_options(uint32_t cp, const NormalizeOpt
     }
   }
   return cp;
+}
+
+/* Normalizes one source code point into zero or more. */
+static int normalize_codepoint_expanded(uint32_t cp, const NormalizeOptions *options, uint32_t out[PRESENTATION_FORM_MAX_LETTERS]) {
+  uint32_t letters[PRESENTATION_FORM_MAX_LETTERS] = {cp};
+  int count = options->ignoreLetterForms ? expand_presentation_form(cp, letters) : 1;
+  int outCount = 0;
+  for (int i = 0; i < count; i++) {
+    uint32_t normalized = normalize_codepoint_with_options(letters[i], options);
+    if (normalized != 0) {
+      out[outCount++] = normalized;
+    }
+  }
+  return outCount;
 }
 
 static int normalize_text_with_options(
@@ -59,12 +70,10 @@ static int normalize_text_with_options(
       continue;
     }
     inPos += consumed;
-    cp = normalize_codepoint_with_options(cp, options);
-    if (cp == 0) {
-      continue;
-    }
-    char encoded[4];
-    int encodedLen = utf8_encode(cp, encoded);
+    uint32_t normalized[PRESENTATION_FORM_MAX_LETTERS];
+    int normalizedCount = normalize_codepoint_expanded(cp, options, normalized);
+    char encoded[PRESENTATION_FORM_MAX_LETTERS * 4];
+    int encodedLen = codepoints_to_utf8(normalized, normalizedCount, encoded, (int)sizeof(encoded));
     if (encodedLen <= 0) {
       continue;
     }
