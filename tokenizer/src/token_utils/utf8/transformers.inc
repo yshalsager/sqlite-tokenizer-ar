@@ -50,6 +50,10 @@ static int utf8_to_codepoints(const char *in, int nIn, uint32_t *out, int outCap
 static int codepoints_to_utf8(const uint32_t *in, int nIn, char *out, int outCap) {
   int outPos = 0;
   for (int i = 0; i < nIn; i++) {
+    if (outCap - outPos >= 4) {
+      outPos += utf8_encode(in[i], out + outPos);
+      continue;
+    }
     char encoded[4];
     int encodedLen = utf8_encode(in[i], encoded);
     if (outPos + encodedLen > outCap) {
