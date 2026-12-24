@@ -106,10 +106,6 @@ static int snippet_query_is_token_codepoint(uint32_t cp) {
   return cp != '_' && is_word_codepoint(cp);
 }
 
-static int snippet_query_is_digit_codepoint(uint32_t cp) {
-  return (cp >= '0' && cp <= '9') || (cp >= 0x0660 && cp <= 0x0669) || (cp >= 0x06F0 && cp <= 0x06F9);
-}
-
 static int snippet_query_is_token_all_digits(const char *token, int nToken) {
   int idx = 0;
   int seen = 0;
@@ -119,7 +115,7 @@ static int snippet_query_is_token_all_digits(const char *token, int nToken) {
     if (!utf8_decode(token + idx, nToken - idx, &consumed, &cp) || consumed <= 0) {
       return 0;
     }
-    if (!snippet_query_is_digit_codepoint(cp)) {
+    if (!is_digit_codepoint(cp)) {
       return 0;
     }
     seen = 1;
@@ -724,34 +720,6 @@ static int snippet_query_collect_value_spans(
   return SQLITE_OK;
 }
 
-static int snippet_query_append_span(SnippetSpan **items, int *count, int *cap, int start, int end) {
-  if (end <= start) {
-    return SQLITE_OK;
-  }
-  if (*count >= *cap) {
-    int required = 0;
-    int rc = ar_checked_int_sum(*count, 1, &required);
-    if (rc != SQLITE_OK) {
-      return rc;
-    }
-    int nextCap = 0;
-    rc = ar_grow_capacity(*cap, required, 16, &nextCap);
-    if (rc != SQLITE_OK) {
-      return rc;
-    }
-    SnippetSpan *next = ar_realloc_array(*items, nextCap, sizeof(SnippetSpan));
-    if (next == NULL) {
-      return SQLITE_NOMEM;
-    }
-    *items = next;
-    *cap = nextCap;
-  }
-  (*items)[*count].start = start;
-  (*items)[*count].end = end;
-  (*count)++;
-  return SQLITE_OK;
-}
-
 static int snippet_query_append_ranked_span(SnippetRankedSpan **items, int *count, int *cap, int start, int end, int priority) {
   if (end <= start) {
     return SQLITE_OK;
@@ -897,7 +865,7 @@ static int snippet_query_render(
     int textLen,
     int start,
     int end,
-    const SnippetSpan *spans,
+    SnippetSpan *spans,
     int spanCount,
     char **outText,
     int *outLen) {
@@ -938,21 +906,11 @@ static int snippet_query_render(
     memcpy(snippet, textCodepoints + s, (size_t)snippetLen * sizeof(uint32_t));
   }
 
-  SnippetSpan *sortedSpans = NULL;
-  if (spanCount > 0) {
-    sortedSpans = ar_malloc_array(spanCount, sizeof(SnippetSpan));
-    if (sortedSpans == NULL) {
-      sqlite3_free(snippet);
-      return SQLITE_NOMEM;
-    }
-    memcpy(sortedSpans, spans, (size_t)spanCount * sizeof(SnippetSpan));
-    spanCount = merge_visible_spans(sortedSpans, spanCount, s, e);
-  }
-
+  spanCount = merge_visible_spans(spans, spanCount, s, e);
   int rc = SQLITE_OK;
   for (int i = spanCount - 1; i >= 0; i--) {
-    int relStart = sortedSpans[i].start - s;
-    int relEnd = sortedSpans[i].end - s;
+    int relStart = spans[i].start - s;
+    int relEnd = spans[i].end - s;
     if (relStart < 0) {
       relStart = 0;
     }
@@ -981,7 +939,6 @@ static int snippet_query_render(
     snippet[relStart + 1] = '[';
     snippetLen += 2;
   }
-  sqlite3_free(sortedSpans);
   if (rc != SQLITE_OK) {
     sqlite3_free(snippet);
     return rc;
@@ -1006,16 +963,9 @@ static int snippet_query_render(
     snippet[snippetLen++] = 0x2026;
   }
 
-  char *utf8 = NULL;
-  int nUtf8 = 0;
-  rc = encode_codepoints_to_utf8_text(snippet, snippetLen, &utf8, &nUtf8);
+  rc = encode_codepoints_to_utf8_text(snippet, snippetLen, outText, outLen);
   sqlite3_free(snippet);
-  if (rc != SQLITE_OK) {
-    return rc;
-  }
-  *outText = utf8;
-  *outLen = nUtf8;
-  return SQLITE_OK;
+  return rc;
 }
 
 static int snippet_query_candidate_is_better(
@@ -1131,7 +1081,7 @@ static void udf_sqlite_tokenizer_ar_build_field_snippet_json(sqlite3_context *co
   int anchorCap = 0;
   for (int i = 0; i < phrases.count; i++) {
     for (int j = 0; j < phraseSpans[i].count; j++) {
-      rc = snippet_query_append_span(&anchors, &anchorCount, &anchorCap, phraseSpans[i].spans[j].start, phraseSpans[i].spans[j].end);
+      rc = append_snippet_span(&anchors, &anchorCount, &anchorCap, phraseSpans[i].spans[j].start, phraseSpans[i].spans[j].end);
       if (rc != SQLITE_OK) {
         break;
       }
@@ -1142,7 +1092,7 @@ static void udf_sqlite_tokenizer_ar_build_field_snippet_json(sqlite3_context *co
   }
   for (int i = 0; rc == SQLITE_OK && i < terms.count; i++) {
     for (int j = 0; j < termSpans[i].count; j++) {
-      rc = snippet_query_append_span(&anchors, &anchorCount, &anchorCap, termSpans[i].spans[j].start, termSpans[i].spans[j].end);
+      rc = append_snippet_span(&anchors, &anchorCount, &anchorCap, termSpans[i].spans[j].start, termSpans[i].spans[j].end);
       if (rc != SQLITE_OK) {
         break;
       }
@@ -1160,7 +1110,7 @@ static void udf_sqlite_tokenizer_ar_build_field_snippet_json(sqlite3_context *co
   }
   if (anchorCount == 0) {
     int fallbackEnd = (textLen > 0) ? 1 : 0;
-    rc = snippet_query_append_span(&anchors, &anchorCount, &anchorCap, 0, fallbackEnd);
+    rc = append_snippet_span(&anchors, &anchorCount, &anchorCap, 0, fallbackEnd);
     if (rc != SQLITE_OK) {
       sqlite3_free(anchors);
       sqlite3_free(textCodepoints);
@@ -1213,7 +1163,7 @@ static void udf_sqlite_tokenizer_ar_build_field_snippet_json(sqlite3_context *co
     if (snippet_query_window_exists(seenWindows, seenWindowCount, start, end)) {
       continue;
     }
-    rc = snippet_query_append_span(&seenWindows, &seenWindowCount, &seenWindowCap, start, end);
+    rc = append_snippet_span(&seenWindows, &seenWindowCount, &seenWindowCap, start, end);
     if (rc != SQLITE_OK) {
       break;
     }

@@ -347,6 +347,9 @@ static int is_snippet_boundary_codepoint(uint32_t cp) {
   return cp == 0x060C || cp == 0x061B || cp == 0x00AB || cp == 0x00BB || cp == 0x2026;
 }
 
+static void snippet_query_snap_window_from_codepoints(
+    const uint32_t *text, int textLen, int start, int end, int scan, int *outStart, int *outEnd);
+
 static void udf_sqlite_tokenizer_ar_snap_snippet_window_json(sqlite3_context *context, int argc, sqlite3_value **argv) {
   if (argc < 3 || argc > 4) {
     sqlite3_result_error(context, "sqlite_tokenizer_ar_snap_snippet_window_json expects 3..4 arguments", -1);
@@ -374,58 +377,8 @@ static void udf_sqlite_tokenizer_ar_snap_snippet_window_json(sqlite3_context *co
     return;
   }
 
-  if (start < 0) {
-    start = 0;
-  }
-  if (end < 0) {
-    end = 0;
-  }
-  if (start > textLen) {
-    start = textLen;
-  }
-  if (end > textLen) {
-    end = textLen;
-  }
-  if (scan < 0) {
-    scan = 0;
-  }
-
-  int outStart = start;
-  int leftBound = start - scan;
-  if (leftBound < 0) {
-    leftBound = 0;
-  }
-  int i = start;
-  while (i > leftBound) {
-    if (is_snippet_boundary_codepoint(codepoints[i - 1])) {
-      outStart = i;
-      break;
-    }
-    i--;
-  }
-
-  int outEnd = end;
-  int rightBound = end + scan;
-  if (rightBound > textLen) {
-    rightBound = textLen;
-  }
-  i = end;
-  while (i < rightBound) {
-    if (is_snippet_boundary_codepoint(codepoints[i])) {
-      outEnd = i;
-      break;
-    }
-    i++;
-  }
-
-  if (outEnd <= outStart) {
-    outStart = start;
-    outEnd = end;
-    if (outEnd < outStart) {
-      outEnd = outStart;
-    }
-  }
-
+  int outStart, outEnd;
+  snippet_query_snap_window_from_codepoints(codepoints, textLen, start, end, scan, &outStart, &outEnd);
   sqlite3_free(codepoints);
   sqlite3_result_text(context, sqlite3_mprintf("{\"start\":%d,\"end\":%d}", outStart, outEnd), -1, sqlite3_free);
 }
@@ -543,6 +496,9 @@ static int parse_ranked_span_token(const char *token, SnippetRankedSpan *outSpan
   return 1;
 }
 
+static int snippet_query_select_non_overlapping(
+    SnippetRankedSpan *ranked, int rankedCount, SnippetSpan **outSpans, int *outCount);
+
 static void udf_sqlite_tokenizer_ar_select_non_overlapping_spans_csv(sqlite3_context *context, int argc, sqlite3_value **argv) {
   if (argc != 1) {
     sqlite3_result_error(context, "sqlite_tokenizer_ar_select_non_overlapping_spans_csv expects 1 argument", -1);
@@ -623,31 +579,13 @@ static void udf_sqlite_tokenizer_ar_select_non_overlapping_spans_csv(sqlite3_con
     return;
   }
 
-  qsort(ranked, (size_t)count, sizeof(SnippetRankedSpan), compare_ranked_spans);
-
-  SnippetSpan *picked = ar_malloc_array(count, sizeof(SnippetSpan));
-  if (picked == NULL) {
+  SnippetSpan *picked = NULL;
+  int pickedCount = 0;
+  if (snippet_query_select_non_overlapping(ranked, count, &picked, &pickedCount) != SQLITE_OK) {
     sqlite3_free(ranked);
     sqlite3_result_error_nomem(context);
     return;
   }
-  int pickedCount = 0;
-  for (int i = 0; i < count; i++) {
-    int overlaps = 0;
-    for (int j = 0; j < pickedCount; j++) {
-      if (spans_overlap_inclusive(ranked[i].start, ranked[i].end, picked[j].start, picked[j].end)) {
-        overlaps = 1;
-        break;
-      }
-    }
-    if (!overlaps) {
-      picked[pickedCount].start = ranked[i].start;
-      picked[pickedCount].end = ranked[i].end;
-      pickedCount++;
-    }
-  }
-
-  qsort(picked, (size_t)pickedCount, sizeof(SnippetSpan), compare_spans_asc);
 
   sqlite3_str *out = sqlite3_str_new(sqlite3_context_db_handle(context));
   if (out == NULL) {
@@ -2182,6 +2120,9 @@ static void udf_sqlite_tokenizer_ar_highlight_analyzed_matches(sqlite3_context *
   sqlite3_result_text(context, out, nOut, sqlite3_free);
 }
 
+static int snippet_query_render(const uint32_t *text, int textLen, int start, int end,
+                                SnippetSpan *spans, int spanCount, char **outText, int *outLen);
+
 static void udf_sqlite_tokenizer_ar_render_snippet_with_highlights(sqlite3_context *context, int argc, sqlite3_value **argv) {
   if (argc != 4) {
     sqlite3_result_error(context, "sqlite_tokenizer_ar_render_snippet_with_highlights expects 4 arguments", -1);
@@ -2211,67 +2152,16 @@ static void udf_sqlite_tokenizer_ar_render_snippet_with_highlights(sqlite3_conte
     return;
   }
 
-  if (start < 0) {
-    start = 0;
-  }
-  if (end < 0) {
-    end = 0;
-  }
-  if (start > textLen) {
-    start = textLen;
-  }
-  if (end > textLen) {
-    end = textLen;
-  }
-  if (end < start) {
-    end = start;
-  }
-
-  int snippetLen = end - start;
-  int snippetCap = 0;
-  if (ar_checked_int_sum(snippetLen, 16, &snippetCap) != SQLITE_OK || snippetCap < 16) {
-    sqlite3_free(textCodepoints);
-    sqlite3_result_error_toobig(context);
-    return;
-  }
-  uint32_t *snippet = ar_malloc_array(snippetCap, sizeof(uint32_t));
-  if (snippet == NULL) {
-    sqlite3_free(textCodepoints);
-    sqlite3_result_error_nomem(context);
-    return;
-  }
-  if (snippetLen > 0) {
-    memcpy(snippet, textCodepoints + start, (size_t)snippetLen * sizeof(uint32_t));
-  }
-
   int spanCount = 0;
-  int spanCap = 8;
-  SnippetSpan *spans = ar_malloc_array(spanCap, sizeof(SnippetSpan));
-  if (spans == NULL) {
-    sqlite3_free(textCodepoints);
-    sqlite3_free(snippet);
-    sqlite3_result_error_nomem(context);
-    return;
-  }
+  int spanCap = 0;
+  SnippetSpan *spans = NULL;
   if (spansCsv != NULL && nSpansCsv > 0) {
-    int spansCopyCap = 0;
-    if (ar_checked_int_sum(nSpansCsv, 1, &spansCopyCap) != SQLITE_OK) {
-      sqlite3_free(textCodepoints);
-      sqlite3_free(snippet);
-      sqlite3_free(spans);
-      sqlite3_result_error_toobig(context);
-      return;
-    }
-    char *copy = sqlite3_malloc64((sqlite3_uint64)spansCopyCap);
+    char *copy = sqlite3_mprintf("%s", spansCsv);
     if (copy == NULL) {
       sqlite3_free(textCodepoints);
-      sqlite3_free(snippet);
-      sqlite3_free(spans);
       sqlite3_result_error_nomem(context);
       return;
     }
-    memcpy(copy, spansCsv, (size_t)nSpansCsv);
-    copy[nSpansCsv] = '\0';
     char *cursor = copy;
     while (cursor != NULL && *cursor != '\0') {
       char *sep = strchr(cursor, ';');
@@ -2280,114 +2170,30 @@ static void udf_sqlite_tokenizer_ar_render_snippet_with_highlights(sqlite3_conte
       }
       SnippetSpan span;
       if (parse_span_token(cursor, &span)) {
-        if (spanCount >= spanCap) {
-          int nextCap = 0;
-          int growRc = ar_grow_capacity(spanCap, spanCount + 1, 8, &nextCap);
-          if (growRc != SQLITE_OK) {
-            sqlite3_free(copy);
-            sqlite3_free(textCodepoints);
-            sqlite3_free(snippet);
-            sqlite3_free(spans);
-            sqlite3_result_error_toobig(context);
-            return;
-          }
-          SnippetSpan *next = ar_realloc_array(spans, nextCap, sizeof(SnippetSpan));
-          if (next == NULL) {
-            sqlite3_free(copy);
-            sqlite3_free(textCodepoints);
-            sqlite3_free(snippet);
-            sqlite3_free(spans);
-            sqlite3_result_error_nomem(context);
-            return;
-          }
-          spans = next;
-          spanCap = nextCap;
+        rc = append_snippet_span(&spans, &spanCount, &spanCap, span.start, span.end);
+        if (rc != SQLITE_OK) {
+          break;
         }
-        spans[spanCount++] = span;
       }
       cursor = (sep == NULL) ? NULL : (sep + 1);
     }
     sqlite3_free(copy);
   }
 
-  spanCount = merge_visible_spans(spans, spanCount, start, start + snippetLen);
-  /* From the end, so earlier offsets stay valid. */
-  for (int i = spanCount - 1; i >= 0; i--) {
-    int relStart = spans[i].start - start;
-    if (relStart < 0) {
-      relStart = 0;
-    }
-    if (relStart > snippetLen) {
-      relStart = snippetLen;
-    }
-    int relEnd = spans[i].end - start;
-    if (relEnd < relStart) {
-      relEnd = relStart;
-    }
-    if (relEnd > snippetLen) {
-      relEnd = snippetLen;
-    }
-
-    rc = ensure_codepoint_capacity(&snippet, &snippetCap, snippetLen + 4 + 2);
-    if (rc != SQLITE_OK) {
-      sqlite3_free(textCodepoints);
-      sqlite3_free(snippet);
-      sqlite3_free(spans);
-      sqlite3_result_error_nomem(context);
-      return;
-    }
-
-    memmove(
-        snippet + relEnd + 2,
-        snippet + relEnd,
-        (size_t)(snippetLen - relEnd) * sizeof(uint32_t));
-    snippet[relEnd] = ']';
-    snippet[relEnd + 1] = ']';
-    snippetLen += 2;
-
-    memmove(
-        snippet + relStart + 2,
-        snippet + relStart,
-        (size_t)(snippetLen - relStart) * sizeof(uint32_t));
-    snippet[relStart] = '[';
-    snippet[relStart + 1] = '[';
-    snippetLen += 2;
-  }
-
-  if (start > 0) {
-    rc = ensure_codepoint_capacity(&snippet, &snippetCap, snippetLen + 2);
-    if (rc != SQLITE_OK) {
-      sqlite3_free(textCodepoints);
-      sqlite3_free(snippet);
-      sqlite3_free(spans);
-      sqlite3_result_error_nomem(context);
-      return;
-    }
-    memmove(snippet + 1, snippet, (size_t)snippetLen * sizeof(uint32_t));
-    snippet[0] = 0x2026;
-    snippetLen++;
-  }
-  if (end < textLen) {
-    rc = ensure_codepoint_capacity(&snippet, &snippetCap, snippetLen + 2);
-    if (rc != SQLITE_OK) {
-      sqlite3_free(textCodepoints);
-      sqlite3_free(snippet);
-      sqlite3_free(spans);
-      sqlite3_result_error_nomem(context);
-      return;
-    }
-    snippet[snippetLen++] = 0x2026;
-  }
-
   char *outText = NULL;
   int outLen = 0;
-  rc = encode_codepoints_to_utf8_text(snippet, snippetLen, &outText, &outLen);
-  sqlite3_free(textCodepoints);
-  sqlite3_free(snippet);
-  sqlite3_free(spans);
-  if (rc != SQLITE_OK) {
-    sqlite3_result_error_nomem(context);
-    return;
+  if (rc == SQLITE_OK) {
+    rc = snippet_query_render(textCodepoints, textLen, start, end, spans, spanCount, &outText, &outLen);
   }
-  sqlite3_result_text(context, outText, outLen, sqlite3_free);
+  sqlite3_free(textCodepoints);
+  sqlite3_free(spans);
+  if (rc == SQLITE_TOOBIG) {
+    sqlite3_result_error_toobig(context);
+  } else if (rc != SQLITE_OK) {
+    sqlite3_result_error_nomem(context);
+  } else if (outText == NULL) {
+    sqlite3_result_text(context, "", 0, SQLITE_STATIC);
+  } else {
+    sqlite3_result_text(context, outText, outLen, sqlite3_free);
+  }
 }
