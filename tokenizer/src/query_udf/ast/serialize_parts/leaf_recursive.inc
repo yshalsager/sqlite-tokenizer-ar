@@ -7,7 +7,7 @@ static int json_builder_append_leaf_entries_from_clause(
     int nParentOccur,
     int *ioNeedsComma,
     int depth) {
-  if (depth > 16) {
+  if (depth > QUERY_AST_MAX_DEPTH) {
     return SQLITE_ERROR;
   }
   const char *effectiveOccur = clause->occur;
@@ -21,39 +21,20 @@ static int json_builder_append_leaf_entries_from_clause(
       &nEffectiveOccur);
 
   if (clause->nKind == 5 && token_equals_ascii_ci(clause->kind, clause->nKind, "group")) {
-    ParsedSimpleAstClause innerA;
-    ParsedSimpleAstClause innerB;
+    ParsedSimpleAstClause *inner = ar_malloc_array(2, sizeof(ParsedSimpleAstClause));
+    if (inner == NULL) {
+      return SQLITE_NOMEM;
+    }
     int innerCount = 0;
-    if (!parse_simple_query_ast_clauses(clause->value, clause->nValue, &innerA, &innerB, &innerCount) || innerCount <= 0) {
-      return SQLITE_ERROR;
-    }
-    int rc = json_builder_append_leaf_entries_from_clause(
-        json,
-        jsonLen,
-        jsonCap,
-        &innerA,
-        effectiveOccur,
-        nEffectiveOccur,
-        ioNeedsComma,
-        depth + 1);
-    if (rc != SQLITE_OK) {
-      return rc;
-    }
-    if (innerCount >= 2) {
+    int rc = parse_simple_query_ast_clauses(clause->value, clause->nValue, &inner[0], &inner[1], &innerCount) && innerCount > 0
+                 ? SQLITE_OK
+                 : SQLITE_ERROR;
+    for (int i = 0; rc == SQLITE_OK && i < innerCount; i++) {
       rc = json_builder_append_leaf_entries_from_clause(
-          json,
-          jsonLen,
-          jsonCap,
-          &innerB,
-          effectiveOccur,
-          nEffectiveOccur,
-          ioNeedsComma,
-          depth + 1);
-      if (rc != SQLITE_OK) {
-        return rc;
-      }
+          json, jsonLen, jsonCap, &inner[i], effectiveOccur, nEffectiveOccur, ioNeedsComma, depth + 1);
     }
-    return SQLITE_OK;
+    sqlite3_free(inner);
+    return rc;
   }
 
   return json_builder_append_leaf_entry(

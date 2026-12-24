@@ -55,7 +55,7 @@ class ExecuteQueryTest(unittest.TestCase):
     def test_stopword_operands_are_dropped(self):
         self.check(
             ['كتاب في الفقه', 'قلم'],
-            {'في AND كتاب': [1], 'كتاب AND في': [1], 'في OR قلم': [2], 'في': [], 'في AND من': []},
+            {'في AND كتاب': [1], 'كتاب AND في': [1], 'في OR قلم': [2], 'في': [], 'في AND من': [], '"في" AND كتاب': [1], '"في" AND "كتاب"': [1]},
         )
 
     def test_boolean_shapes(self):
@@ -82,6 +82,8 @@ class ExecuteQueryTest(unittest.TestCase):
                 '+alpha +beta delta': [1, 4],
                 'alpha -gamma -beta': [2],
                 '-alpha -beta -gamma': [],
+                'alpha -+beta -gamma': [2],
+                'alpha --beta -gamma': [2],
                 '+(alpha gamma) + beta - "beta gamma"': [4],
             },
         )
@@ -97,10 +99,35 @@ class ExecuteQueryTest(unittest.TestCase):
         self.check([' '.join(words), 'word7', 'other'], {' '.join(words): [1, 2], ' AND '.join(words): [1]})
 
     def test_wildcard_brackets_are_literal(self):
-        self.check(['abc', 'bbc'], {'[ab]b?': []})
+        self.check(['abc', 'bbc'], {'[ab]b?': [], '[ab]*': []})
+
+    def test_wildcards_ignore_case_beyond_ascii(self):
+        self.check(['Éclair', 'éclat'], {'É?lair': [1], 'ÉCL*': [1, 2]})
+
+    def test_analyzed_prefix_in_page_text_is_ordinary_text(self):
+        self.check(['\ue001بر الوالدين واجب', 'بر الوالدين واجب'], {'"بر الوالدين"': [1, 2]})
+        conn = connect()
+        analyzed = scalar(conn, 'SELECT sqlite_tokenizer_ar_analyze_json(?)', '\ue001الكتاب في')
+        self.assertEqual(json.loads(analyzed), ['كتاب'])
+        planned = scalar(conn, "SELECT sqlite_tokenizer_ar_plan_query_json(?,'page','{}')", '"\ue001foo\0' + 'A' * 100 + '"')
+        self.assertIn('match_template', json.loads(planned))
+
+    def test_plan_reports_excluded_phrases(self):
+        sql = "SELECT sqlite_tokenizer_ar_plan_query_json(?,'page','{}')"
+        planned = json.loads(scalar(connect(), sql, 'كتاب -"كتاب في الفقه"'))
+        self.assertEqual(planned['unsupported'], ['verification_boolean'])
+
+    def test_deep_queries_parse_and_plan(self):
+        conn = connect()
+        words = [f'word{i}' for i in range(25)]
+        parsed = scalar(conn, 'SELECT sqlite_tokenizer_ar_parse_query_ast_json(?)', ' '.join(words))
+        self.assertIn('word24', parsed)
+        sql = "SELECT sqlite_tokenizer_ar_plan_query_json(?,'page','{}')"
+        planned = json.loads(scalar(conn, sql, ' AND '.join(words) + ' AND "كتاب الفقه"'))
+        self.assertEqual(planned['unsupported'], [])
 
     def test_vocalised_wildcard(self):
-        self.check(['كتاب', 'قلم'], {'كِتَ*': [1], 'أ*': []})
+        self.check(['كتاب', 'قلم', 'أحمد'], {'كِتَ*': [1], 'أ*': [3]})
 
 
 class HighlightTest(unittest.TestCase):
@@ -140,6 +167,14 @@ class HighlightTest(unittest.TestCase):
     def test_raw_terms_match_whole_words(self):
         self.assertEqual(self.highlight('فيل في الفيلم', ['فيل'], 'all', ['في']), '[فيل] [في] الفيلم')
 
+    def test_all_raw_terms_are_required(self):
+        self.assertIsNone(self.highlight('قال فيها', [], 'all', ['فيها', 'من']))
+        self.assertEqual(self.highlight('قال فيها', [], 'all', ['فيها']), 'قال [فيها]')
+
+    def test_emoji_and_case(self):
+        self.assertEqual(self.matches('👍🏽 😊', ['👍🏽'], 'phrase'), 1)
+        self.assertEqual(self.matches('ünal', ['Ünal'], 'any'), 1)
+
     def test_overlapping_spans_render_once(self):
         sql = 'SELECT sqlite_tokenizer_ar_render_snippet_with_highlights(?,?,?,?)'
         self.assertEqual(scalar(self.conn, sql, 'abcdefghij', 2, 8, '3:5;4:6;0:1;9:10'), '…c[[def]]gh…')
@@ -178,6 +213,10 @@ class ExtendedNormalizationTest(unittest.TestCase):
 
     def test_stopwords_with_marks(self):
         self.assertEqual(self.hits('extended_normalization', 'هٰذا', 'هٰذا'), 0)
+
+    def test_option_terms_use_the_same_spelling(self):
+        self.assertEqual(self.hits('extended_normalization stem_exclusion کتابها', 'کتابها', 'كتاب'), 0)
+        self.assertEqual(self.hits('stopwords کتاب extended_normalization', 'کتاب', 'کتاب'), 0)
 
     def test_longest_token_of_ligatures(self):
         text = 'ﷲ' * 255

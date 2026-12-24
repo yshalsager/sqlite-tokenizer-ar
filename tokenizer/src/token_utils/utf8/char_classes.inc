@@ -129,3 +129,18 @@ static int is_presentation_form(uint32_t cp) {
   uint32_t letters[PRESENTATION_FORM_MAX_LETTERS];
   return expand_presentation_form(cp, letters) != 1 || letters[0] != cp;
 }
+
+/* Rewrites spelling variants that Lucene's ArabicNormalizer keeps apart. */
+static int normalize_extended(const uint32_t *in, int len, uint32_t *out) {
+  int outLen = 0;
+  for (int i = 0; i < len; i++) {
+    uint32_t letters[PRESENTATION_FORM_MAX_LETTERS];
+    int count = expand_presentation_form(in[i], letters);
+    for (int j = 0; j < count; j++) {
+      if (!is_ignorable_mark(letters[j])) {
+        out[outLen++] = unify_letter_variant(letters[j]);
+      }
+    }
+  }
+  return outLen;
+}

@@ -280,7 +280,7 @@ Behavior:
 - Stem-exclusion terms are normalized before comparison, so surface forms such as `مدرسة` match the normalized pre-stem token `مدرسه`.
 - All other pipeline stages still apply.
 - `honorific_expansions` is off by default. When enabled, it expands a small built-in honorific private-use glyph map before token segmentation, then runs the normal analyzer pipeline on the expanded phrase.
-- `extended_normalization` is off by default because it goes beyond Lucene. It removes Quranic marks, dagger alef, soft hyphens, ZWNJ/ZWJ and direction marks, maps `ٱ`, `ی` and `ک` to `ا`, `ي` and `ك`, and spells presentation forms such as `ﻋﻠﻢ` as ordinary letters, all before stopwords and stemming. So `هٰذا` matches `هذا`, but `ٱلكتٰب` becomes `الكتب`, not `الكتاب`. Rebuild the index after changing it.
+- `extended_normalization` is off by default because it goes beyond Lucene. It removes Quranic marks, dagger alef, soft hyphens, ZWNJ/ZWJ and direction marks, maps `ٱ`, `ی` and `ک` to `ا`, `ي` and `ك`, and spells presentation forms such as `ﻋﻠﻢ` as ordinary letters, all before stopwords and stemming. So `الرحمٰن` matches `الرحمن`, but `ٱلكتٰب` becomes `الكتب`, not `الكتاب`. Rebuild the index after changing it.
 - Unknown tokenizer arguments are rejected so option typos fail during virtual-table creation.
 
 Example:

@@ -73,7 +73,7 @@ SQLITE_TOKENIZER_AR_EXPORT int sqlite3_sqlitetokenizerar_init(
   static fts5_tokenizer tokenizer = {
       .xCreate = arabic_create,
       .xDelete = arabic_delete,
-      .xTokenize = arabic_tokenize,
+      .xTokenize = arabic_tokenize_fts5,
   };
 
   int rc = fts->xCreateTokenizer(fts, "sqlite_tokenizer_ar", NULL, &tokenizer, NULL);

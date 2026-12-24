@@ -67,7 +67,7 @@ static int plan_query_append_verify_phrases(
     const char *query, int nQuery, char **json, int *nJson, int *jsonCap, int *count) {
   SnippetQueryStringList phrases;
   memset(&phrases, 0, sizeof(phrases));
-  int rc = snippet_query_collect_from_query_recursive(query, nQuery, NULL, &phrases, 0);
+  int rc = snippet_query_collect_from_query_recursive(query, nQuery, NULL, &phrases, 1, 0);
   for (int i = 0; rc == SQLITE_OK && i < phrases.count; i++) {
     char *termsJson = NULL;
     int nTermsJson = 0;
@@ -102,11 +102,10 @@ static int plan_query_append_verify_phrases(
   return rc;
 }
 
-static const char *plan_query_verify_unsupported_reason(const char *query, int nQuery, int depth) {
-  if (depth > 16) {
-    return "verification_boolean";
-  }
-  ParsedSimpleAstClause clauses[2];
+static const char *plan_query_verify_unsupported_reason(const char *query, int nQuery, int depth);
+
+static const char *plan_query_clauses_unsupported_reason(
+    ParsedSimpleAstClause *clauses, const char *query, int nQuery, int depth) {
   int clauseCount = 0;
   if (!parse_simple_query_ast_clauses(query, nQuery, &clauses[0], &clauses[1], &clauseCount)) {
     return "verification_boolean";
@@ -148,6 +147,16 @@ static const char *plan_query_verify_unsupported_reason(const char *query, int n
     }
   }
   return NULL;
+}
+
+static const char *plan_query_verify_unsupported_reason(const char *query, int nQuery, int depth) {
+  ParsedSimpleAstClause *clauses = depth > QUERY_AST_MAX_DEPTH ? NULL : ar_malloc_array(2, sizeof(ParsedSimpleAstClause));
+  if (clauses == NULL) {
+    return "verification_boolean";
+  }
+  const char *reason = plan_query_clauses_unsupported_reason(clauses, query, nQuery, depth);
+  sqlite3_free(clauses);
+  return reason;
 }
 
 static void udf_sqlite_tokenizer_ar_plan_query_json(sqlite3_context *context, int argc, sqlite3_value **argv) {

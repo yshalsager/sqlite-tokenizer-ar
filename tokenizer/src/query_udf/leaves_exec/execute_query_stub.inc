@@ -20,6 +20,7 @@ enum {
   EXECUTE_QUERY_COMPILE_OK = 0,
   EXECUTE_QUERY_COMPILE_UNSUPPORTED = 1,
   EXECUTE_QUERY_COMPILE_NOMEM = 2,
+  EXECUTE_QUERY_COMPILE_SQL_ERROR = 3,
 };
 
 static int execute_query_append_double(char **json, int *jsonLen, int *jsonCap, double value) {
@@ -706,6 +707,21 @@ static int execute_query_append_match_term(char **json, int *jsonLen, int *jsonC
 
 static const ArabicTokenizer kDefaultTokenizer = {0};
 
+static int execute_query_append_guarded_term(char **json, int *jsonLen, int *jsonCap, const char *terms, int nTerms) {
+  char *guarded = NULL;
+  int nGuarded = 0;
+  int guardedCap = 0;
+  int rc = json_builder_append_bytes(&guarded, &nGuarded, &guardedCap, ANALYZED_QUERY_PREFIX, ANALYZED_QUERY_PREFIX_LEN);
+  if (rc == SQLITE_OK) {
+    rc = json_builder_append_bytes(&guarded, &nGuarded, &guardedCap, terms, nTerms);
+  }
+  if (rc == SQLITE_OK) {
+    rc = execute_query_append_match_term(json, jsonLen, jsonCap, guarded, nGuarded);
+  }
+  sqlite3_free(guarded);
+  return rc;
+}
+
 /* Appends space-separated analyzed terms as one quoted MATCH string, guarding terms a second analysis would change. */
 static int execute_query_append_analyzed_terms(
     const ArabicTokenizer *tokenizer, char **json, int *jsonLen, int *jsonCap, const char *terms, int nTerms) {
@@ -727,13 +743,7 @@ static int execute_query_append_analyzed_terms(
   if (stable && pos == nTerms) {
     return execute_query_append_match_term(json, jsonLen, jsonCap, terms, nTerms);
   }
-  char *guarded = sqlite3_mprintf("%s%.*s", ANALYZED_QUERY_PREFIX, nTerms, terms);
-  if (guarded == NULL) {
-    return SQLITE_NOMEM;
-  }
-  rc = execute_query_append_match_term(json, jsonLen, jsonCap, guarded, nTerms + ANALYZED_QUERY_PREFIX_LEN);
-  sqlite3_free(guarded);
-  return rc;
+  return execute_query_append_guarded_term(json, jsonLen, jsonCap, terms, nTerms);
 }
 
 /* Prefixes go through the analyzer as FTS5 always did, unless it would discard them. */
@@ -747,15 +757,8 @@ static int execute_query_append_prefix_term(
   if (rc != SQLITE_OK) {
     return rc;
   }
-  char *guarded = count > 0 ? NULL : sqlite3_mprintf("%s%.*s", ANALYZED_QUERY_PREFIX, nPrefix, prefix);
-  if (count > 0) {
-    rc = execute_query_append_match_term(json, jsonLen, jsonCap, prefix, nPrefix);
-  } else if (guarded == NULL) {
-    rc = SQLITE_NOMEM;
-  } else {
-    rc = execute_query_append_match_term(json, jsonLen, jsonCap, guarded, nPrefix + ANALYZED_QUERY_PREFIX_LEN);
-  }
-  sqlite3_free(guarded);
+  rc = count > 0 ? execute_query_append_match_term(json, jsonLen, jsonCap, prefix, nPrefix)
+                 : execute_query_append_guarded_term(json, jsonLen, jsonCap, prefix, nPrefix);
   return rc == SQLITE_OK ? json_builder_append_char(json, jsonLen, jsonCap, '*') : rc;
 }
 
@@ -1278,6 +1281,20 @@ static int execute_query_build_pattern_compiled_from_terms(char **terms, int ter
   return rc;
 }
 
+/* FTS5 would drop anything else from a prefix, so such patterns are compared with the vocabulary instead. */
+static int is_word_text(const char *text, int nText) {
+  int pos = 0;
+  while (pos < nText) {
+    int consumed = 0;
+    uint32_t cp = 0;
+    if (!utf8_decode(text + pos, nText - pos, &consumed, &cp) || !is_word_codepoint(cp)) {
+      return 0;
+    }
+    pos += consumed;
+  }
+  return 1;
+}
+
 static int execute_query_build_wildcard_compiled(
     sqlite3 *db, int fieldKind, const char *pattern, int nPattern, char **compiledOut, int *nCompiledOut) {
   NormalizeOptions options = {
@@ -1308,7 +1325,7 @@ static int execute_query_build_wildcard_compiled(
     /* fall through to cleanup */
   } else if (wildcards == nNormalized) {
     rc = execute_query_build_single_token_compiled("__nohit__", 9, compiledOut, nCompiledOut);
-  } else if (wildcards == 1 && normalized[nNormalized - 1] == '*') {
+  } else if (wildcards == 1 && normalized[nNormalized - 1] == '*' && is_word_text(normalized, nNormalized - 1)) {
     char *compiled = NULL;
     int nCompiled = 0;
     int compiledCap = 0;
@@ -3066,7 +3083,9 @@ static int execute_query_compile_leaf_for_field(
         if (patternRc == SQLITE_OK) {
           patternRc = execute_query_unwrap_outer_parens(compiledOut, nCompiledOut);
         }
-        return patternRc == SQLITE_OK ? EXECUTE_QUERY_COMPILE_OK : EXECUTE_QUERY_COMPILE_NOMEM;
+        return patternRc == SQLITE_OK      ? EXECUTE_QUERY_COMPILE_OK
+               : patternRc == SQLITE_NOMEM ? EXECUTE_QUERY_COMPILE_NOMEM
+                                           : EXECUTE_QUERY_COMPILE_SQL_ERROR;
       }
       return parseRc == 3 ? EXECUTE_QUERY_COMPILE_NOMEM : EXECUTE_QUERY_COMPILE_UNSUPPORTED;
     }
@@ -4045,8 +4064,8 @@ static void udf_sqlite_tokenizer_ar_execute_query_json(sqlite3_context *context,
             -1);
         return;
       }
-      if ((!booleanClauseA.isPhrase && booleanClauseA.token.analyzedCount != 1) ||
-          (!booleanClauseB.isPhrase && booleanClauseB.token.analyzedCount != 1)) {
+      if ((booleanClauseA.isPhrase ? booleanClauseA.phraseTermCount == 0 : booleanClauseA.token.analyzedCount != 1) ||
+          (booleanClauseB.isPhrase ? booleanClauseB.phraseTermCount == 0 : booleanClauseB.token.analyzedCount != 1)) {
         /* Stopwords and tokens that split need the general compiler. */
         modeBoolean = 0;
         modeBooleanNot = 0;
@@ -4145,7 +4164,11 @@ static void udf_sqlite_tokenizer_ar_execute_query_json(sqlite3_context *context,
       sqlite3_free(compiledExpr);
       sqlite3_free(pageBooleanCompiled);
       sqlite3_free(titleBooleanCompiled);
-      sqlite3_result_error_nomem(context);
+      if (rc == EXECUTE_QUERY_COMPILE_SQL_ERROR) {
+        sqlite3_result_error(context, sqlite3_errmsg(db), -1);
+      } else {
+        sqlite3_result_error_nomem(context);
+      }
       return;
     }
     pageCompiled = (pageBooleanCompiled != NULL) ? pageBooleanCompiled : "(\"__nohit__\")";

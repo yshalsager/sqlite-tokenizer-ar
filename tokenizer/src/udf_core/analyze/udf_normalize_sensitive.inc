@@ -101,6 +101,11 @@ static int is_word_codepoint(uint32_t cp) {
   }
 }
 
+static int is_separator_codepoint(uint32_t cp) {
+  int cls = word_class(cp);
+  return !is_word_codepoint(cp) && (cp < 0x80 || (cls != WB_EMOJI && cls != WB_EMOJI_MODIFIER && cls != WB_REGIONAL_INDICATOR));
+}
+
 /*
  * outOrigIndexMap[i] is the source code point index of the i-th normalized code point, and
  * outOrigIndexMap[*outCount] is the source length, so a match can be extended over its trailing marks.
@@ -112,8 +117,9 @@ static int normalize_to_codepoints(
     uint32_t **outCodepoints,
     int **outOrigIndexMap,
     int *outCount) {
-  /* No input byte yields more than two code points: the densest presentation form is four letters in three bytes. */
-  sqlite3_uint64 cap = (sqlite3_uint64)(nInput > 0 ? nInput : 0) * 2 + 1;
+  /* The densest presentation form is four letters in three bytes. */
+  sqlite3_uint64 inputLen = nInput > 0 ? (sqlite3_uint64)nInput : 0;
+  sqlite3_uint64 cap = inputLen + inputLen / 3 + 1;
   uint32_t *codepoints = sqlite3_malloc64(cap * sizeof(uint32_t));
   int *origIndexMap = outOrigIndexMap == NULL ? NULL : sqlite3_malloc64(cap * sizeof(int));
   if (codepoints == NULL || (outOrigIndexMap != NULL && origIndexMap == NULL)) {
@@ -135,7 +141,7 @@ static int normalize_to_codepoints(
     uint32_t normalized[PRESENTATION_FORM_MAX_LETTERS];
     int normalizedCount = normalize_codepoint_expanded(cp, options, normalized);
     for (int i = 0; i < normalizedCount; i++) {
-      if (options->collapseSeparators && !is_word_codepoint(normalized[i])) {
+      if (options->collapseSeparators && is_separator_codepoint(normalized[i])) {
         if (count > 0 && codepoints[count - 1] == ' ') {
           continue;
         }
@@ -2118,6 +2124,7 @@ static void udf_sqlite_tokenizer_ar_highlight_analyzed_matches(sqlite3_context *
       return;
     }
     int rawMatches = 0;
+    int rawMissing = 0;
     if (strcmp(mode, "phrase") == 0) {
       char *phrase = NULL;
       int nPhrase = 0;
@@ -2155,6 +2162,7 @@ static void udf_sqlite_tokenizer_ar_highlight_analyzed_matches(sqlite3_context *
         rc = collect_normalized_match_spans(
             text, nText, rawTerms.items[i], rawTerms.lens[i], 0, 1, limit, &candidates, &candidateCount, &candidateCap, &termMatches);
         rawMatches += termMatches;
+        rawMissing += termMatches == 0;
       }
     } else {
       rc = SQLITE_MISUSE;
@@ -2170,7 +2178,7 @@ static void udf_sqlite_tokenizer_ar_highlight_analyzed_matches(sqlite3_context *
       sqlite3_result_error_nomem(context);
       return;
     }
-    if (rawMatches > 0 && (analyzedTermCount == 0 || strcmp(mode, "any") == 0)) {
+    if (rawMatches > 0 && (strcmp(mode, "any") == 0 || (analyzedTermCount == 0 && (rawMissing == 0 || strcmp(mode, "all") != 0)))) {
       requirementsMet = 1;
     }
   }

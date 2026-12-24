@@ -2,8 +2,8 @@ static uint32_t normalize_codepoint_with_options(uint32_t cp, const NormalizeOpt
   if (options->keepWildcards && (cp == '*' || cp == '?')) {
     return cp;
   }
-  if (options->lowercase && cp >= 'A' && cp <= 'Z') {
-    cp += 32;
+  if (options->lowercase && !is_digit_codepoint(cp)) {
+    cp = fold_codepoint_stage1(cp);
   }
   if (options->ignoreDiacritics && is_ignorable_mark(cp)) {
     return 0;

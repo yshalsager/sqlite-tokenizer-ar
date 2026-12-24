@@ -45,7 +45,10 @@ static int find_first_top_level_operand_end(const char *text, int start, int end
 
 enum { OPERAND_REQUIRED = 1, OPERAND_OPTIONAL = 2, OPERAND_EXCLUDED = 4 };
 
-/* Reads the next whitespace-separated operand. `outBody` skips a leading `-`, which `outRole` already records. */
+/*
+ * Reads the next whitespace-separated operand. `outBody` skips a leading `-`, which `outRole` already records.
+ * Repeated signs count once, and any `-` among them excludes.
+ */
 static int next_signed_operand(const char *text, int end, int *pos, int *outRole, int *outStart, int *outBody, int *outEnd) {
   int start = *pos;
   while (start < end && isspace((unsigned char)text[start])) {
@@ -55,9 +58,10 @@ static int next_signed_operand(const char *text, int end, int *pos, int *outRole
     return 0;
   }
   int body = start;
-  *outRole = text[start] == '+' ? OPERAND_REQUIRED : text[start] == '-' ? OPERAND_EXCLUDED : OPERAND_OPTIONAL;
-  if (*outRole != OPERAND_OPTIONAL) {
-    body++;
+  *outRole = OPERAND_OPTIONAL;
+  while (body < end && (text[body] == '+' || text[body] == '-')) {
+    *outRole = text[body] == '-' || *outRole == OPERAND_EXCLUDED ? OPERAND_EXCLUDED : OPERAND_REQUIRED;
+    start = body++;
     while (body < end && isspace((unsigned char)text[body])) {
       body++;
     }
@@ -86,7 +90,14 @@ static int gather_signed_operands(
       continue;
     }
     if (take == 1) {
-      return parse_simple_operand_clause(text, operandStart, operandEnd, out);
+      if (!parse_simple_operand_clause(text, body, operandEnd, out)) {
+        return 0;
+      }
+      if (role == OPERAND_EXCLUDED) {
+        out->occur = "MUST_NOT";
+        out->nOccur = 8;
+      }
+      return 1;
     }
     int nBody = operandEnd - body;
     if (length + nBody + 1 >= (int)sizeof(out->value)) {

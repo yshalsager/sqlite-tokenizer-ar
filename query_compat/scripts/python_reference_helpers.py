@@ -788,10 +788,10 @@ def build_execution_plan_reference(
     options: SearchOptions,
 ) -> SqliteExecutionPlan:
     def compile_operand(kind: str, value: str) -> str | None:
-        def compile_phrase_operand(phrase_value: str, explicit_slop: int) -> str:
+        def compile_phrase_operand(phrase_value: str, explicit_slop: int) -> str | None:
             terms, rel_positions = analyze_phrase_terms_with_positions_reference(conn, phrase_value)
             if len(terms) == 0:
-                return quote_match_term_reference('__nohit__')
+                return None
             if len(terms) == 1:
                 return quote_analyzed_terms_reference(conn, terms[:1])
             implicit_slop = max(0, rel_positions[-1] - (len(terms) - 1))

@@ -353,6 +353,7 @@ static int snippet_query_collect_from_clause_recursive(
     const ParsedSimpleAstClause *clause,
     SnippetQueryStringList *termOut,
     SnippetQueryStringList *phraseOut,
+    int includeExcluded,
     int depth);
 
 static int snippet_query_collect_from_query_recursive(
@@ -360,6 +361,7 @@ static int snippet_query_collect_from_query_recursive(
     int nQuery,
     SnippetQueryStringList *termOut,
     SnippetQueryStringList *phraseOut,
+    int includeExcluded,
     int depth) {
   if (query == NULL || nQuery <= 0) {
     return SQLITE_OK;
@@ -374,8 +376,8 @@ static int snippet_query_collect_from_query_recursive(
   int clauseCount = 0;
   int rc = parse_simple_query_ast_clauses(query, nQuery, &clauses[0], &clauses[1], &clauseCount) ? SQLITE_OK : SQLITE_ERROR;
   for (int i = 0; rc == SQLITE_OK && i < clauseCount; i++) {
-    if (!token_equals_ascii_ci(clauses[i].occur, clauses[i].nOccur, "MUST_NOT")) {
-      rc = snippet_query_collect_from_clause_recursive(&clauses[i], termOut, phraseOut, depth + 1);
+    if (includeExcluded || !token_equals_ascii_ci(clauses[i].occur, clauses[i].nOccur, "MUST_NOT")) {
+      rc = snippet_query_collect_from_clause_recursive(&clauses[i], termOut, phraseOut, includeExcluded, depth + 1);
     }
   }
   sqlite3_free(clauses);
@@ -386,6 +388,7 @@ static int snippet_query_collect_from_clause_recursive(
     const ParsedSimpleAstClause *clause,
     SnippetQueryStringList *termOut,
     SnippetQueryStringList *phraseOut,
+    int includeExcluded,
     int depth) {
   if (clause == NULL) {
     return SQLITE_OK;
@@ -395,13 +398,13 @@ static int snippet_query_collect_from_clause_recursive(
   }
 
   if (clause->nKind == 5 && token_equals_ascii_ci(clause->kind, clause->nKind, "group")) {
-    return snippet_query_collect_from_query_recursive(clause->value, clause->nValue, termOut, phraseOut, depth + 1);
+    return snippet_query_collect_from_query_recursive(clause->value, clause->nValue, termOut, phraseOut, includeExcluded, depth + 1);
   }
 
   const char *innerQuery = NULL;
   int nInnerQuery = 0;
   if (snippet_query_extract_field_group_inner(clause, &innerQuery, &nInnerQuery)) {
-    return snippet_query_collect_from_query_recursive(innerQuery, nInnerQuery, termOut, phraseOut, depth + 1);
+    return snippet_query_collect_from_query_recursive(innerQuery, nInnerQuery, termOut, phraseOut, includeExcluded, depth + 1);
   }
 
   if (termOut != NULL && clause->nKind == 5 && token_equals_ascii_ci(clause->kind, clause->nKind, "token")) {
@@ -497,7 +500,7 @@ static void udf_sqlite_tokenizer_ar_extract_snippet_query_terms_json(sqlite3_con
 
   SnippetQueryStringList terms;
   memset(&terms, 0, sizeof(terms));
-  int rc = snippet_query_collect_from_query_recursive(query, nQuery, &terms, NULL, 0);
+  int rc = snippet_query_collect_from_query_recursive(query, nQuery, &terms, NULL, 0, 0);
   if (rc == SQLITE_ERROR) {
     snippet_query_string_list_free(&terms);
     sqlite3_result_error(
@@ -541,7 +544,7 @@ static void udf_sqlite_tokenizer_ar_extract_snippet_query_phrases_json(sqlite3_c
 
   SnippetQueryStringList phrases;
   memset(&phrases, 0, sizeof(phrases));
-  int rc = snippet_query_collect_from_query_recursive(query, nQuery, NULL, &phrases, 0);
+  int rc = snippet_query_collect_from_query_recursive(query, nQuery, NULL, &phrases, 0, 0);
   if (rc == SQLITE_ERROR) {
     snippet_query_string_list_free(&phrases);
     sqlite3_result_error(
@@ -1079,7 +1082,7 @@ static void udf_sqlite_tokenizer_ar_build_field_snippet_json(sqlite3_context *co
   SnippetQueryStringList phrases;
   memset(&terms, 0, sizeof(terms));
   memset(&phrases, 0, sizeof(phrases));
-  int rc = snippet_query_collect_from_query_recursive(query, nQuery, &terms, &phrases, 0);
+  int rc = snippet_query_collect_from_query_recursive(query, nQuery, &terms, &phrases, 0, 0);
   if (rc == SQLITE_ERROR) {
     snippet_query_string_list_free(&terms);
     snippet_query_string_list_free(&phrases);

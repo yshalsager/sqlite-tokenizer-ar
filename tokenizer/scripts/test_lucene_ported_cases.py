@@ -200,6 +200,7 @@ def main() -> None:
             )
             assert_terms(conn, 'tok-division-sign-split', 'رم÷اح', ['رم', 'اح'])
             assert_terms(conn, 'tok-soft-hyphen', 'abc\u00addef', ['abc\u00addef'])
+            assert_terms(conn, 'tok-hebrew-quote', "א'1 א'_ א'_1 א'ב", ["א'1", "א'_", "א'_1", "א'ב"])
 
             # Expected terms below were produced by Lucene 9.9.0's ArabicAnalyzer.
             for text, expected in (

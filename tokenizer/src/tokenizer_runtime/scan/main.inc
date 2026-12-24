@@ -1,18 +1,3 @@
-/* Rewrites spelling variants that Lucene's ArabicNormalizer keeps apart. */
-static int normalize_extended(const uint32_t *in, int len, uint32_t *out) {
-  int outLen = 0;
-  for (int i = 0; i < len; i++) {
-    uint32_t letters[PRESENTATION_FORM_MAX_LETTERS];
-    int count = expand_presentation_form(in[i], letters);
-    for (int j = 0; j < count; j++) {
-      if (!is_ignorable_mark(letters[j])) {
-        out[outLen++] = unify_letter_variant(letters[j]);
-      }
-    }
-  }
-  return outLen;
-}
-
 static int emit_analyzed_query(
     void *pCtx,
     const char *pText,
@@ -116,10 +101,6 @@ static int arabic_tokenize(
     int nText,
     int (*xToken)(void *pCtx, int tflags, const char *pToken, int nToken, int iStart, int iEnd)) {
   ArabicTokenizer *tokenizer = (ArabicTokenizer *)pTokenizer;
-  if ((flags & FTS5_TOKENIZE_QUERY) != 0 && nText > ANALYZED_QUERY_PREFIX_LEN &&
-      memcmp(pText, ANALYZED_QUERY_PREFIX, ANALYZED_QUERY_PREFIX_LEN) == 0) {
-    return emit_analyzed_query(pCtx, pText, nText, xToken);
-  }
   char *expandedText = NULL;
   const char *scanText = pText;
   int scanLen = nText;
@@ -137,4 +118,19 @@ static int arabic_tokenize(
   int rc = arabic_tokenize_scan(tokenizer, pCtx, flags, scanText, scanLen, xToken);
   sqlite3_free(expandedText);
   return rc;
+}
+
+/* What FTS5 calls. Only MATCH strings may carry the analyzed prefix: internal callers pass user and page text. */
+static int arabic_tokenize_fts5(
+    Fts5Tokenizer *pTokenizer,
+    void *pCtx,
+    int flags,
+    const char *pText,
+    int nText,
+    int (*xToken)(void *pCtx, int tflags, const char *pToken, int nToken, int iStart, int iEnd)) {
+  if ((flags & FTS5_TOKENIZE_QUERY) != 0 && nText > ANALYZED_QUERY_PREFIX_LEN &&
+      memcmp(pText, ANALYZED_QUERY_PREFIX, ANALYZED_QUERY_PREFIX_LEN) == 0) {
+    return emit_analyzed_query(pCtx, pText, nText, xToken);
+  }
+  return arabic_tokenize(pTokenizer, pCtx, flags, pText, nText, xToken);
 }
