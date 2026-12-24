@@ -303,9 +303,17 @@ static int execute_query_hits_append(ExecuteQueryHit **hits, int *count, int *ca
 }
 
 static int execute_query_lookup_doc_len(const ExecuteQueryBookLen *lens, int lensCount, int bookId) {
-  for (int i = 0; i < lensCount; i++) {
-    if (lens[i].bookId == bookId) {
-      return lens[i].docLen;
+  int low = 0;
+  int high = lensCount - 1;
+  while (low <= high) {
+    int mid = low + (high - low) / 2;
+    if (lens[mid].bookId == bookId) {
+      return lens[mid].docLen;
+    }
+    if (lens[mid].bookId < bookId) {
+      low = mid + 1;
+    } else {
+      high = mid - 1;
     }
   }
   return 0;
@@ -380,6 +388,27 @@ static int execute_query_lucene_idf_via_sql(sqlite3 *db, int docCount, int docFr
   return SQLITE_OK;
 }
 
+/* FTS5 stores one varint token count per column in %_docsize. */
+static sqlite3_int64 execute_query_docsize_tokens(const unsigned char *sizes, int nSizes) {
+  sqlite3_int64 total = 0;
+  sqlite3_int64 value = 0;
+  int nValue = 0;
+  for (int i = 0; i < nSizes; i++) {
+    nValue++;
+    if (nValue == 9) {
+      value = (value << 8) | sizes[i];
+    } else {
+      value = (value << 7) | (sizes[i] & 0x7F);
+    }
+    if (nValue == 9 || (sizes[i] & 0x80) == 0) {
+      total += value;
+      value = 0;
+      nValue = 0;
+    }
+  }
+  return total;
+}
+
 static int execute_query_load_field_stats(
     sqlite3 *db,
     int fieldKind,
@@ -388,8 +417,8 @@ static int execute_query_load_field_stats(
     int *docCountOut,
     float *avgdlOut) {
   const char *sql = (fieldKind == 1)
-                        ? "SELECT m.book_id, COUNT(*) FROM qcv_page_vocab_inst v JOIN page_doc_map m ON m.rowid = v.doc GROUP BY m.book_id"
-                        : "SELECT m.book_id, COUNT(*) FROM qcv_title_vocab_inst v JOIN title_doc_map m ON m.rowid = v.doc GROUP BY m.book_id";
+                        ? "SELECT m.book_id, d.sz FROM page_fts_docsize d JOIN page_doc_map m ON m.rowid = d.id ORDER BY m.book_id"
+                        : "SELECT m.book_id, d.sz FROM title_fts_docsize d JOIN title_doc_map m ON m.rowid = d.id ORDER BY m.book_id";
 
   sqlite3_stmt *stmt = NULL;
   int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
@@ -400,18 +429,23 @@ static int execute_query_load_field_stats(
   ExecuteQueryBookLen *lens = NULL;
   int lensCount = 0;
   int lensCap = 0;
-  int totalTokens = 0;
+  sqlite3_int64 totalTokens = 0;
   while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
     int bookId = sqlite3_column_int(stmt, 0);
-    int docLen = sqlite3_column_int(stmt, 1);
-    if (docLen < 0) {
-      docLen = 0;
+    const unsigned char *sizes = (const unsigned char *)sqlite3_column_blob(stmt, 1);
+    sqlite3_int64 tokens = execute_query_docsize_tokens(sizes, sqlite3_column_bytes(stmt, 1));
+    if (tokens <= 0) {
+      continue;
     }
-    rc = execute_query_book_lens_append(&lens, &lensCount, &lensCap, bookId, docLen);
-    if (rc != SQLITE_OK) {
-      break;
+    if (lensCount == 0 || lens[lensCount - 1].bookId != bookId) {
+      rc = execute_query_book_lens_append(&lens, &lensCount, &lensCap, bookId, 0);
+      if (rc != SQLITE_OK) {
+        break;
+      }
     }
-    totalTokens += docLen;
+    sqlite3_int64 docLen = lens[lensCount - 1].docLen + tokens;
+    lens[lensCount - 1].docLen = docLen > INT_MAX ? INT_MAX : (int)docLen;
+    totalTokens += tokens;
   }
   int finalizeRc = sqlite3_finalize(stmt);
   if (rc == SQLITE_DONE) {
@@ -995,8 +1029,8 @@ static int execute_query_expand_wildcard_terms(
     int maxExpansions,
     char ***termsOut,
     int *termCountOut) {
-  const char *sql = (fieldKind == 1) ? "SELECT term FROM qcv_page_vocab WHERE sqlite_tokenizer_ar_wildcard_match(term, ?) ORDER BY term LIMIT ?"
-                                      : "SELECT term FROM qcv_title_vocab WHERE sqlite_tokenizer_ar_wildcard_match(term, ?) ORDER BY term LIMIT ?";
+  const char *sql = (fieldKind == 1) ? "SELECT term FROM qcv_page_vocab WHERE term GLOB ? AND term <> '" EMPTY_TERM_SENTINEL "' ORDER BY term LIMIT ?"
+                                      : "SELECT term FROM qcv_title_vocab WHERE term GLOB ? AND term <> '" EMPTY_TERM_SENTINEL "' ORDER BY term LIMIT ?";
   sqlite3_stmt *stmt = NULL;
   int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
   if (rc != SQLITE_OK) {
@@ -1069,8 +1103,10 @@ static int execute_query_expand_fuzzy_terms(
   }
 
   const char *sql = (fieldKind == 1)
-                        ? "SELECT term FROM qcv_page_vocab WHERE sqlite_tokenizer_ar_levenshtein(term, ?, ?) <= ? ORDER BY term LIMIT ?"
-                        : "SELECT term FROM qcv_title_vocab WHERE sqlite_tokenizer_ar_levenshtein(term, ?, ?) <= ? ORDER BY term LIMIT ?";
+                        ? "SELECT term FROM (SELECT term, doc, sqlite_tokenizer_ar_levenshtein(term, ?1, ?2) AS edits FROM qcv_page_vocab "
+                          "WHERE edits <= ?2 AND term <> '" EMPTY_TERM_SENTINEL "' ORDER BY edits, doc DESC, term LIMIT ?3) ORDER BY term"
+                        : "SELECT term FROM (SELECT term, doc, sqlite_tokenizer_ar_levenshtein(term, ?1, ?2) AS edits FROM qcv_title_vocab "
+                          "WHERE edits <= ?2 AND term <> '" EMPTY_TERM_SENTINEL "' ORDER BY edits, doc DESC, term LIMIT ?3) ORDER BY term";
   sqlite3_stmt *stmt = NULL;
   rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
   if (rc != SQLITE_OK) {
@@ -1082,10 +1118,7 @@ static int execute_query_expand_fuzzy_terms(
     rc = sqlite3_bind_int(stmt, 2, edits);
   }
   if (rc == SQLITE_OK) {
-    rc = sqlite3_bind_int(stmt, 3, edits);
-  }
-  if (rc == SQLITE_OK) {
-    rc = sqlite3_bind_int(stmt, 4, maxExpansions);
+    rc = sqlite3_bind_int(stmt, 3, maxExpansions);
   }
   sqlite3_free(normalizedBase);
   if (rc != SQLITE_OK) {
@@ -1238,16 +1271,62 @@ static void execute_query_apply_boost_inplace(ExecuteQueryHit *hits, int hitCoun
   }
 }
 
-static int execute_query_find_hit_index(const ExecuteQueryHit *hits, int hitCount, int bookId, int itemId) {
-  for (int i = 0; i < hitCount; i++) {
-    if (hits[i].bookId == bookId && hits[i].itemId == itemId) {
-      return i;
-    }
+#define EXECUTE_QUERY_BOOLEAN_TERM_LIMIT 1000000
+
+static int execute_query_hit_compare_item(const void *left, const void *right) {
+  const ExecuteQueryHit *a = (const ExecuteQueryHit *)left;
+  const ExecuteQueryHit *b = (const ExecuteQueryHit *)right;
+  if (a->bookId != b->bookId) {
+    return a->bookId < b->bookId ? -1 : 1;
   }
-  return -1;
+  return (a->itemId > b->itemId) - (a->itemId < b->itemId);
 }
 
-#define EXECUTE_QUERY_BOOLEAN_TERM_LIMIT 1000000
+/* Each side holds an item at most once. */
+static int execute_query_merge_boolean_hits(
+    int opAnd,
+    const ExecuteQueryHit *leftHits,
+    int leftCount,
+    const ExecuteQueryHit *rightHits,
+    int rightCount,
+    int limit,
+    ExecuteQueryHit **hitsOut,
+    int *hitCountOut) {
+  *hitsOut = NULL;
+  *hitCountOut = 0;
+  int total = 0;
+  int rc = ar_checked_int_sum(leftCount, rightCount, &total);
+  if (rc != SQLITE_OK || total == 0) {
+    return rc;
+  }
+  ExecuteQueryHit *merged = ar_malloc_array(total, sizeof(ExecuteQueryHit));
+  if (merged == NULL) {
+    return SQLITE_NOMEM;
+  }
+  if (leftCount > 0) {
+    memcpy(merged, leftHits, (size_t)leftCount * sizeof(ExecuteQueryHit));
+  }
+  if (rightCount > 0) {
+    memcpy(merged + leftCount, rightHits, (size_t)rightCount * sizeof(ExecuteQueryHit));
+  }
+  qsort(merged, (size_t)total, sizeof(ExecuteQueryHit), execute_query_hit_compare_item);
+
+  int mergedCount = 0;
+  for (int i = 0; i < total; i++) {
+    ExecuteQueryHit hit = merged[i];
+    int inBoth = (i + 1 < total && execute_query_hit_compare_item(&hit, &merged[i + 1]) == 0);
+    if (inBoth) {
+      hit.score = execute_query_f32_add(hit.score, merged[++i].score);
+    }
+    if (inBoth || !opAnd) {
+      merged[mergedCount++] = hit;
+    }
+  }
+  qsort(merged, (size_t)mergedCount, sizeof(ExecuteQueryHit), execute_query_hit_compare_field);
+  *hitsOut = merged;
+  *hitCountOut = mergedCount > limit ? limit : mergedCount;
+  return SQLITE_OK;
+}
 
 static int execute_query_score_simple_boolean_field(
     sqlite3 *db,
@@ -1316,60 +1395,12 @@ static int execute_query_score_simple_boolean_field(
     return rc;
   }
 
-  ExecuteQueryHit *merged = NULL;
-  int mergedCount = 0;
-  int mergedCap = 0;
-  if (opAnd) {
-    for (int i = 0; i < leftCount; i++) {
-      int rightIdx = execute_query_find_hit_index(rightHits, rightCount, leftHits[i].bookId, leftHits[i].itemId);
-      if (rightIdx < 0) {
-        continue;
-      }
-      float leftComponent = execute_query_f32_mul(leftHits[i].score, left->boost);
-      float rightComponent = execute_query_f32_mul(rightHits[rightIdx].score, right->boost);
-      float score = execute_query_f32_add(leftComponent, rightComponent);
-      rc = execute_query_hits_append(
-          &merged, &mergedCount, &mergedCap, fieldKind, leftHits[i].bookId, leftHits[i].itemId, score);
-      if (rc != SQLITE_OK) {
-        break;
-      }
-    }
-  } else {
-    for (int i = 0; i < leftCount; i++) {
-      float score = execute_query_f32_mul(leftHits[i].score, left->boost);
-      rc = execute_query_hits_append(
-          &merged, &mergedCount, &mergedCap, fieldKind, leftHits[i].bookId, leftHits[i].itemId, score);
-      if (rc != SQLITE_OK) {
-        break;
-      }
-    }
-    for (int i = 0; rc == SQLITE_OK && i < rightCount; i++) {
-      float rightComponent = execute_query_f32_mul(rightHits[i].score, right->boost);
-      int idx = execute_query_find_hit_index(merged, mergedCount, rightHits[i].bookId, rightHits[i].itemId);
-      if (idx >= 0) {
-        merged[idx].score = execute_query_f32_add(merged[idx].score, rightComponent);
-        continue;
-      }
-      rc = execute_query_hits_append(
-          &merged, &mergedCount, &mergedCap, fieldKind, rightHits[i].bookId, rightHits[i].itemId, rightComponent);
-    }
-  }
+  execute_query_apply_boost_inplace(leftHits, leftCount, left->boost);
+  execute_query_apply_boost_inplace(rightHits, rightCount, right->boost);
+  rc = execute_query_merge_boolean_hits(opAnd, leftHits, leftCount, rightHits, rightCount, limit, hitsOut, hitCountOut);
   sqlite3_free(leftHits);
   sqlite3_free(rightHits);
-  if (rc != SQLITE_OK) {
-    sqlite3_free(merged);
-    return rc;
-  }
-
-  if (mergedCount > 1) {
-    qsort(merged, (size_t)mergedCount, sizeof(ExecuteQueryHit), execute_query_hit_compare_field);
-  }
-  if (mergedCount > limit) {
-    mergedCount = limit;
-  }
-  *hitsOut = merged;
-  *hitCountOut = mergedCount;
-  return SQLITE_OK;
+  return rc;
 }
 
 static int execute_query_build_single_token_compiled(const char *token, int nToken, char **compiledOut, int *nCompiledOut) {
@@ -1863,43 +1894,58 @@ static int execute_query_upper_bound_int(const int *values, int nValues, int nee
   return lo;
 }
 
-static int execute_query_phrase_freq_dfs(
+/*
+ * Counts the increasing offset sequences that spell the phrase within `slop` extra positions.
+ * ways[i] is the number of sequences ending at the current term's i-th offset.
+ */
+static int execute_query_phrase_freq(
     const int **offsetsByTerm,
     const int *countsByTerm,
     const int *phrasePositions,
     int termCount,
     int slop,
-    int termIndex,
-    int firstOffset,
-    int prevOffset) {
-  if (termIndex >= termCount) {
-    if (firstOffset < 0 || prevOffset < 0) {
-      return 0;
+    sqlite3_int64 *prevWays,
+    sqlite3_int64 *ways) {
+  sqlite3_int64 freq = 0;
+  for (int first = 0; first < countsByTerm[0]; first++) {
+    int firstOffset = offsetsByTerm[0][first];
+    int prevStart = first;
+    int prevEnd = first + 1;
+    prevWays[first] = 1;
+    for (int term = 1; term < termCount && prevStart < prevEnd; term++) {
+      const int *prevOffsets = offsetsByTerm[term - 1];
+      const int *offsets = offsetsByTerm[term];
+      int start = execute_query_upper_bound_int(offsets, countsByTerm[term], prevOffsets[prevStart]);
+      int end = start;
+      int prev = prevStart;
+      sqlite3_int64 reachable = 0;
+      for (; end < countsByTerm[term]; end++) {
+        int extra = offsets[end] - firstOffset - phrasePositions[term];
+        if (extra > slop) {
+          break;
+        }
+        while (prev < prevEnd && prevOffsets[prev] < offsets[end]) {
+          reachable += prevWays[prev++];
+        }
+        if (reachable > INT_MAX) {
+          reachable = INT_MAX;
+        }
+        ways[end] = (slop == 0 && extra != 0) ? 0 : reachable;
+      }
+      sqlite3_int64 *swap = prevWays;
+      prevWays = ways;
+      ways = swap;
+      prevStart = start;
+      prevEnd = end;
     }
-    int spanLimit = phrasePositions[termCount - 1];
-    int extra = (prevOffset - firstOffset) - spanLimit;
-    return (extra <= slop) ? 1 : 0;
+    for (int i = prevStart; i < prevEnd; i++) {
+      freq += prevWays[i];
+    }
+    if (freq >= INT_MAX) {
+      return INT_MAX;
+    }
   }
-
-  const int *offsets = offsetsByTerm[termIndex];
-  int nOffsets = countsByTerm[termIndex];
-  int startPos = (prevOffset < 0) ? 0 : execute_query_upper_bound_int(offsets, nOffsets, prevOffset);
-  int count = 0;
-  for (int i = startPos; i < nOffsets; i++) {
-    int offset = offsets[i];
-    if (firstOffset < 0) {
-      count += execute_query_phrase_freq_dfs(
-          offsetsByTerm, countsByTerm, phrasePositions, termCount, slop, termIndex + 1, offset, offset);
-      continue;
-    }
-    int minimumExtra = (offset - firstOffset) - phrasePositions[termIndex];
-    if (minimumExtra > slop) {
-      break;
-    }
-    count += execute_query_phrase_freq_dfs(
-        offsetsByTerm, countsByTerm, phrasePositions, termCount, slop, termIndex + 1, firstOffset, offset);
-  }
-  return count;
+  return (int)freq;
 }
 
 static int execute_query_count_phrase_frequency(
@@ -1907,9 +1953,11 @@ static int execute_query_count_phrase_frequency(
     int entryCount,
     const ExecutePhraseTerm *phraseTerms,
     int termCount,
-    int slop) {
+    int slop,
+    int *freqOut) {
+  *freqOut = 0;
   if (termCount < 2 || phraseTerms == NULL) {
-    return 0;
+    return SQLITE_OK;
   }
   const int **offsetsByTerm = ar_malloc_array(termCount, sizeof(int *));
   int *countsByTerm = ar_malloc_array(termCount, sizeof(int));
@@ -1918,28 +1966,39 @@ static int execute_query_count_phrase_frequency(
     sqlite3_free(offsetsByTerm);
     sqlite3_free(countsByTerm);
     sqlite3_free(phrasePositions);
-    return 0;
+    return SQLITE_NOMEM;
   }
 
+  int maxCount = 0;
   for (int i = 0; i < termCount; i++) {
     int idx = execute_query_find_term_offsets(entries, entryCount, phraseTerms[i].term, phraseTerms[i].nTerm);
     if (idx < 0 || entries[idx].count <= 0) {
       sqlite3_free(offsetsByTerm);
       sqlite3_free(countsByTerm);
       sqlite3_free(phrasePositions);
-      return 0;
+      return SQLITE_OK;
     }
     offsetsByTerm[i] = entries[idx].offsets;
     countsByTerm[i] = entries[idx].count;
+    if (entries[idx].count > maxCount) {
+      maxCount = entries[idx].count;
+    }
     phrasePositions[i] = phraseTerms[i].relPosition;
   }
 
-  int freq = execute_query_phrase_freq_dfs(
-      offsetsByTerm, countsByTerm, phrasePositions, termCount, slop, 0, -1, -1);
+  sqlite3_int64 *prevWays = ar_malloc_array(maxCount, sizeof(sqlite3_int64));
+  sqlite3_int64 *ways = ar_malloc_array(maxCount, sizeof(sqlite3_int64));
+  int rc = SQLITE_NOMEM;
+  if (prevWays != NULL && ways != NULL) {
+    *freqOut = execute_query_phrase_freq(offsetsByTerm, countsByTerm, phrasePositions, termCount, slop, prevWays, ways);
+    rc = SQLITE_OK;
+  }
+  sqlite3_free(prevWays);
+  sqlite3_free(ways);
   sqlite3_free(offsetsByTerm);
   sqlite3_free(countsByTerm);
   sqlite3_free(phrasePositions);
-  return freq;
+  return rc;
 }
 
 static int execute_query_collect_phrase_hits(
@@ -1975,6 +2034,8 @@ static int execute_query_collect_phrase_hits(
   }
 
   float weight = 0.0f;
+  int rarest = 0;
+  int rarestDocFreq = INT_MAX;
   for (int i = 0; i < phraseTermCount; i++) {
     int docFreq = 0;
     rc = execute_query_load_doc_freq(db, fieldKind, phraseTerms[i].term, phraseTerms[i].nTerm, &docFreq);
@@ -1985,6 +2046,10 @@ static int execute_query_collect_phrase_hits(
     if (docFreq <= 0) {
       sqlite3_free(lens);
       return SQLITE_OK;
+    }
+    if (docFreq < rarestDocFreq) {
+      rarest = i;
+      rarestDocFreq = docFreq;
     }
     float idf = 0.0f;
     rc = execute_query_lucene_idf_via_sql(db, docCount, docFreq, &idf);
@@ -2012,7 +2077,7 @@ static int execute_query_collect_phrase_hits(
     rc = sqlite3_prepare_v2(db, "SELECT sqlite_tokenizer_ar_lucene_term_score(?, ?, ?, ?, ?, ?)", -1, &scoreStmt, NULL);
   }
   if (rc == SQLITE_OK) {
-    rc = sqlite3_bind_text(candidateStmt, 1, phraseTerms[0].term, phraseTerms[0].nTerm, SQLITE_TRANSIENT);
+    rc = sqlite3_bind_text(candidateStmt, 1, phraseTerms[rarest].term, phraseTerms[rarest].nTerm, SQLITE_TRANSIENT);
   }
   if (rc != SQLITE_OK) {
     sqlite3_finalize(candidateStmt);
@@ -2026,13 +2091,13 @@ static int execute_query_collect_phrase_hits(
   int hitCount = 0;
   int hitCap = 0;
   while ((rc = sqlite3_step(candidateStmt)) == SQLITE_ROW) {
-    int rowid = sqlite3_column_int(candidateStmt, 0);
+    sqlite3_int64 rowid = sqlite3_column_int64(candidateStmt, 0);
     int bookId = sqlite3_column_int(candidateStmt, 1);
     int itemId = sqlite3_column_int(candidateStmt, 2);
 
     sqlite3_reset(sourceStmt);
     sqlite3_clear_bindings(sourceStmt);
-    int stepRc = sqlite3_bind_int(sourceStmt, 1, rowid);
+    int stepRc = sqlite3_bind_int64(sourceStmt, 1, rowid);
     if (stepRc != SQLITE_OK) {
       rc = stepRc;
       break;
@@ -2059,8 +2124,12 @@ static int execute_query_collect_phrase_hits(
       rc = entryRc;
       break;
     }
-    int phraseFreq = execute_query_count_phrase_frequency(entries, entryCount, phraseTerms, phraseTermCount, phraseSlop);
+    int phraseFreq = 0;
+    rc = execute_query_count_phrase_frequency(entries, entryCount, phraseTerms, phraseTermCount, phraseSlop, &phraseFreq);
     execute_query_free_term_offsets(entries, entryCount);
+    if (rc != SQLITE_OK) {
+      break;
+    }
     if (phraseFreq <= 0) {
       continue;
     }
@@ -2527,67 +2596,6 @@ static int execute_query_collect_boolean_clause_hits(
   return SQLITE_OK;
 }
 
-static int execute_query_merge_boolean_hits(
-    int fieldKind,
-    int opAnd,
-    const ExecuteQueryHit *leftHits,
-    int leftCount,
-    const ExecuteQueryHit *rightHits,
-    int rightCount,
-    int limit,
-    ExecuteQueryHit **hitsOut,
-    int *hitCountOut) {
-  *hitsOut = NULL;
-  *hitCountOut = 0;
-  ExecuteQueryHit *merged = NULL;
-  int mergedCount = 0;
-  int mergedCap = 0;
-  int rc = SQLITE_OK;
-  if (opAnd) {
-    for (int i = 0; i < leftCount; i++) {
-      int rightIdx = execute_query_find_hit_index(rightHits, rightCount, leftHits[i].bookId, leftHits[i].itemId);
-      if (rightIdx < 0) {
-        continue;
-      }
-      float score = execute_query_f32_add(leftHits[i].score, rightHits[rightIdx].score);
-      rc = execute_query_hits_append(
-          &merged, &mergedCount, &mergedCap, fieldKind, leftHits[i].bookId, leftHits[i].itemId, score);
-      if (rc != SQLITE_OK) {
-        break;
-      }
-    }
-  } else {
-    for (int i = 0; i < leftCount; i++) {
-      rc = execute_query_hits_append(
-          &merged, &mergedCount, &mergedCap, fieldKind, leftHits[i].bookId, leftHits[i].itemId, leftHits[i].score);
-      if (rc != SQLITE_OK) {
-        break;
-      }
-    }
-    for (int i = 0; rc == SQLITE_OK && i < rightCount; i++) {
-      int idx = execute_query_find_hit_index(merged, mergedCount, rightHits[i].bookId, rightHits[i].itemId);
-      if (idx >= 0) {
-        merged[idx].score = execute_query_f32_add(merged[idx].score, rightHits[i].score);
-        continue;
-      }
-      rc = execute_query_hits_append(
-          &merged, &mergedCount, &mergedCap, fieldKind, rightHits[i].bookId, rightHits[i].itemId, rightHits[i].score);
-    }
-  }
-  if (rc != SQLITE_OK) {
-    sqlite3_free(merged);
-    return rc;
-  }
-  if (mergedCount > 1) {
-    qsort(merged, (size_t)mergedCount, sizeof(ExecuteQueryHit), execute_query_hit_compare_field);
-  }
-  if (mergedCount > limit) {
-    mergedCount = limit;
-  }
-  *hitsOut = merged;
-  *hitCountOut = mergedCount;
-  return SQLITE_OK;
-}
 
 static int execute_query_append_boolean_clause_compiled(
     const ExecuteBooleanClause *clause,
@@ -3992,8 +4000,10 @@ static void udf_sqlite_tokenizer_ar_execute_query_json(sqlite3_context *context,
       nTitleCompiled = (titleBooleanCompiled != NULL) ? (int)strlen(titleBooleanCompiled) : 13;
 
       int patternScopeFieldKind = tokenPattern.scopeFieldKind;
-      int runPatternPage = ((requestedFieldKind == 1 || requestedFieldKind == 3) && (patternScopeFieldKind == 0 || patternScopeFieldKind == 1));
-      int runPatternTitle = ((requestedFieldKind == 2 || requestedFieldKind == 3) && (patternScopeFieldKind == 0 || patternScopeFieldKind == 2));
+      int runPatternPage = ((requestedFieldKind == 1 || requestedFieldKind == 3) && (patternScopeFieldKind == 0 || patternScopeFieldKind == 1) &&
+                            (forcedScopeFieldKind == 0 || forcedScopeFieldKind == 1));
+      int runPatternTitle = ((requestedFieldKind == 2 || requestedFieldKind == 3) && (patternScopeFieldKind == 0 || patternScopeFieldKind == 2) &&
+                             (forcedScopeFieldKind == 0 || forcedScopeFieldKind == 2));
       if (!runPatternPage && (requestedFieldKind == 1 || requestedFieldKind == 3)) {
         pageCompiled = "(\"__nohit__\")";
         nPageCompiled = 13;
@@ -4210,9 +4220,15 @@ static void udf_sqlite_tokenizer_ar_execute_query_json(sqlite3_context *context,
     nTitleCompiled = nTitleBooleanCompiled;
   }
   if (wrapForcedScopeCompiled && forcedScopeFieldKind != 0) {
+    char *wrapped = NULL;
+    int nWrapped = 0;
     if (forcedScopeFieldKind == 1) {
-      rc = execute_query_wrap_compiled_expression(pageCompiled, nPageCompiled, &pageBooleanCompiled, &nPageBooleanCompiled);
-      if (rc != SQLITE_OK) {
+      rc = execute_query_wrap_compiled_expression(pageCompiled, nPageCompiled, &wrapped, &nWrapped);
+      if (rc == SQLITE_OK) {
+        sqlite3_free(pageBooleanCompiled);
+        pageBooleanCompiled = wrapped;
+        nPageBooleanCompiled = nWrapped;
+      } else {
         execute_query_free_parsed_token_clause(&tokenA);
         execute_query_free_parsed_token_clause(&tokenB);
         execute_query_free_phrase_terms(phraseTerms, phraseTermCount);
@@ -4227,8 +4243,12 @@ static void udf_sqlite_tokenizer_ar_execute_query_json(sqlite3_context *context,
       pageCompiled = pageBooleanCompiled;
       nPageCompiled = nPageBooleanCompiled;
     } else if (forcedScopeFieldKind == 2) {
-      rc = execute_query_wrap_compiled_expression(titleCompiled, nTitleCompiled, &titleBooleanCompiled, &nTitleBooleanCompiled);
-      if (rc != SQLITE_OK) {
+      rc = execute_query_wrap_compiled_expression(titleCompiled, nTitleCompiled, &wrapped, &nWrapped);
+      if (rc == SQLITE_OK) {
+        sqlite3_free(titleBooleanCompiled);
+        titleBooleanCompiled = wrapped;
+        nTitleBooleanCompiled = nWrapped;
+      } else {
         execute_query_free_parsed_token_clause(&tokenA);
         execute_query_free_parsed_token_clause(&tokenB);
         execute_query_free_phrase_terms(phraseTerms, phraseTermCount);
@@ -4247,24 +4267,25 @@ static void udf_sqlite_tokenizer_ar_execute_query_json(sqlite3_context *context,
 
   int runPage = 0;
   int runTitle = 0;
-  if (modeRecursiveBm25) {
-    runPage = (requestedFieldKind == 1 || requestedFieldKind == 3);
-    runTitle = (requestedFieldKind == 2 || requestedFieldKind == 3);
-  } else {
-    int scopeFieldKind = modeBoolean ? 0 : (modePhrase ? phraseScopeFieldKind : (modeTokenPattern ? tokenPattern.scopeFieldKind : tokenA.scopeFieldKind));
+  int fieldsAlreadyScoped =
+      modeRecursiveBm25 || mixedBooleanHasScopedClauses || (modeBoolean && !modeBooleanMixed && booleanHasScopedTokens);
+  {
+    int scopeFieldKind = 0;
     if (forcedScopeFieldKind != 0) {
       scopeFieldKind = forcedScopeFieldKind;
+    } else if (!modeBoolean && !modeRecursiveBm25) {
+      scopeFieldKind = modePhrase ? phraseScopeFieldKind : tokenA.scopeFieldKind;
     }
     runPage = ((requestedFieldKind == 1 || requestedFieldKind == 3) && (scopeFieldKind == 0 || scopeFieldKind == 1));
     runTitle = ((requestedFieldKind == 2 || requestedFieldKind == 3) && (scopeFieldKind == 0 || scopeFieldKind == 2));
     if (!runPage && (requestedFieldKind == 1 || requestedFieldKind == 3)) {
-      if (!(modeBoolean && (((!modeBooleanMixed) && booleanHasScopedTokens) || mixedBooleanHasScopedClauses))) {
+      if (!fieldsAlreadyScoped || modeRecursiveBm25) {
         pageCompiled = "(\"__nohit__\")";
         nPageCompiled = 13;
       }
     }
     if (!runTitle && (requestedFieldKind == 2 || requestedFieldKind == 3)) {
-      if (!(modeBoolean && (((!modeBooleanMixed) && booleanHasScopedTokens) || mixedBooleanHasScopedClauses))) {
+      if (!fieldsAlreadyScoped || modeRecursiveBm25) {
         titleCompiled = "(\"__nohit__\")";
         nTitleCompiled = 13;
       }
@@ -4277,17 +4298,6 @@ static void udf_sqlite_tokenizer_ar_execute_query_json(sqlite3_context *context,
       rc = execute_query_collect_bm25_hits(db, 1, pageCompiled, nPageCompiled, limit, &pageHits, &pageHitCount);
       if (rc == SQLITE_OK) {
         rc = execute_query_apply_recursive_token_boosts(db, 1, query, nQuery, pageHits, pageHitCount);
-      }
-    } else if (modeTokenPattern) {
-      if (tokenPattern.hasWildcard) {
-        scoresAreF32 = 0;
-        rc = execute_query_collect_constant_hits(db, 1, pageCompiled, nPageCompiled, limit, &pageHits, &pageHitCount);
-      } else {
-        scoresAreF32 = 0;
-        rc = execute_query_collect_bm25_hits(db, 1, pageCompiled, nPageCompiled, limit, &pageHits, &pageHitCount);
-      }
-      if (rc == SQLITE_OK) {
-        execute_query_apply_boost_inplace(pageHits, pageHitCount, tokenPattern.boost);
       }
     } else if (modeBoolean) {
       if (modeBooleanMixed) {
@@ -4306,12 +4316,12 @@ static void udf_sqlite_tokenizer_ar_execute_query_json(sqlite3_context *context,
                 db, 1, &booleanClauseB, EXECUTE_QUERY_BOOLEAN_TERM_LIMIT, &rightHits, &rightCount);
           }
           if (rc == SQLITE_OK) {
-            rc = execute_query_merge_boolean_hits(1, opAnd, leftHits, leftCount, rightHits, rightCount, limit, &pageHits, &pageHitCount);
+            rc = execute_query_merge_boolean_hits(opAnd, leftHits, leftCount, rightHits, rightCount, limit, &pageHits, &pageHitCount);
           }
           sqlite3_free(leftHits);
           sqlite3_free(rightHits);
         }
-      } else if (modeBooleanNot || booleanHasScopedTokens || forceBm25Execution) {
+      } else if (modeBooleanNot || booleanHasScopedTokens || forceBm25Execution || tokenA.analyzedCount > 1 || tokenB.analyzedCount > 1) {
         scoresAreF32 = 0;
         rc = execute_query_collect_bm25_hits(db, 1, pageCompiled, nPageCompiled, limit, &pageHits, &pageHitCount);
         if (rc == SQLITE_OK) {
@@ -4335,6 +4345,12 @@ static void udf_sqlite_tokenizer_ar_execute_query_json(sqlite3_context *context,
       }
     } else if (tokenA.analyzedCount == 1 && tokenA.analyzedTerm != NULL && tokenA.nAnalyzedTerm > 0) {
       rc = execute_query_collect_field_hits(db, 1, tokenA.analyzedTerm, tokenA.nAnalyzedTerm, limit, &pageHits, &pageHitCount);
+      if (rc == SQLITE_OK) {
+        execute_query_apply_boost_inplace(pageHits, pageHitCount, tokenA.boost);
+      }
+    } else if (tokenA.analyzedCount > 1) {
+      scoresAreF32 = 0;
+      rc = execute_query_collect_bm25_hits(db, 1, pageCompiled, nPageCompiled, limit, &pageHits, &pageHitCount);
       if (rc == SQLITE_OK) {
         execute_query_apply_boost_inplace(pageHits, pageHitCount, tokenA.boost);
       }
@@ -4367,17 +4383,6 @@ static void udf_sqlite_tokenizer_ar_execute_query_json(sqlite3_context *context,
       if (rc == SQLITE_OK) {
         rc = execute_query_apply_recursive_token_boosts(db, 2, query, nQuery, titleHits, titleHitCount);
       }
-    } else if (modeTokenPattern) {
-      if (tokenPattern.hasWildcard) {
-        scoresAreF32 = 0;
-        rc = execute_query_collect_constant_hits(db, 2, titleCompiled, nTitleCompiled, limit, &titleHits, &titleHitCount);
-      } else {
-        scoresAreF32 = 0;
-        rc = execute_query_collect_bm25_hits(db, 2, titleCompiled, nTitleCompiled, limit, &titleHits, &titleHitCount);
-      }
-      if (rc == SQLITE_OK) {
-        execute_query_apply_boost_inplace(titleHits, titleHitCount, tokenPattern.boost);
-      }
     } else if (modeBoolean) {
       if (modeBooleanMixed) {
         if (modeBooleanNot) {
@@ -4395,12 +4400,12 @@ static void udf_sqlite_tokenizer_ar_execute_query_json(sqlite3_context *context,
                 db, 2, &booleanClauseB, EXECUTE_QUERY_BOOLEAN_TERM_LIMIT, &rightHits, &rightCount);
           }
           if (rc == SQLITE_OK) {
-            rc = execute_query_merge_boolean_hits(2, opAnd, leftHits, leftCount, rightHits, rightCount, limit, &titleHits, &titleHitCount);
+            rc = execute_query_merge_boolean_hits(opAnd, leftHits, leftCount, rightHits, rightCount, limit, &titleHits, &titleHitCount);
           }
           sqlite3_free(leftHits);
           sqlite3_free(rightHits);
         }
-      } else if (modeBooleanNot || booleanHasScopedTokens || forceBm25Execution) {
+      } else if (modeBooleanNot || booleanHasScopedTokens || forceBm25Execution || tokenA.analyzedCount > 1 || tokenB.analyzedCount > 1) {
         scoresAreF32 = 0;
         rc = execute_query_collect_bm25_hits(db, 2, titleCompiled, nTitleCompiled, limit, &titleHits, &titleHitCount);
         if (rc == SQLITE_OK) {
@@ -4424,6 +4429,12 @@ static void udf_sqlite_tokenizer_ar_execute_query_json(sqlite3_context *context,
       }
     } else if (tokenA.analyzedCount == 1 && tokenA.analyzedTerm != NULL && tokenA.nAnalyzedTerm > 0) {
       rc = execute_query_collect_field_hits(db, 2, tokenA.analyzedTerm, tokenA.nAnalyzedTerm, limit, &titleHits, &titleHitCount);
+      if (rc == SQLITE_OK) {
+        execute_query_apply_boost_inplace(titleHits, titleHitCount, tokenA.boost);
+      }
+    } else if (tokenA.analyzedCount > 1) {
+      scoresAreF32 = 0;
+      rc = execute_query_collect_bm25_hits(db, 2, titleCompiled, nTitleCompiled, limit, &titleHits, &titleHitCount);
       if (rc == SQLITE_OK) {
         execute_query_apply_boost_inplace(titleHits, titleHitCount, tokenA.boost);
       }
