@@ -360,35 +360,6 @@ static int execute_query_ensure_vocab_tables(sqlite3 *db) {
   return SQLITE_OK;
 }
 
-static int execute_query_lucene_idf_via_sql(sqlite3 *db, int docCount, int docFreq, float *outIdf) {
-  sqlite3_stmt *stmt = NULL;
-  int rc = sqlite3_prepare_v2(db, "SELECT sqlite_tokenizer_ar_lucene_idf(?, ?)", -1, &stmt, NULL);
-  if (rc != SQLITE_OK) {
-    return rc;
-  }
-  rc = sqlite3_bind_int(stmt, 1, docCount);
-  if (rc == SQLITE_OK) {
-    rc = sqlite3_bind_int(stmt, 2, docFreq);
-  }
-  if (rc != SQLITE_OK) {
-    sqlite3_finalize(stmt);
-    return rc;
-  }
-  rc = sqlite3_step(stmt);
-  if (rc == SQLITE_ROW) {
-    *outIdf = (float)sqlite3_column_double(stmt, 0);
-    rc = SQLITE_OK;
-  }
-  int finalizeRc = sqlite3_finalize(stmt);
-  if (rc != SQLITE_OK) {
-    return rc;
-  }
-  if (finalizeRc != SQLITE_OK) {
-    return finalizeRc;
-  }
-  return SQLITE_OK;
-}
-
 /* FTS5 stores one varint token count per column in %_docsize. */
 static sqlite3_int64 execute_query_docsize_tokens(const unsigned char *sizes, int nSizes) {
   sqlite3_int64 total = 0;
@@ -539,12 +510,7 @@ static int execute_query_collect_field_hits(
     sqlite3_free(lens);
     return SQLITE_OK;
   }
-  float weight = 0.0f;
-  rc = execute_query_lucene_idf_via_sql(db, docCount, docFreq, &weight);
-  if (rc != SQLITE_OK) {
-    sqlite3_free(lens);
-    return rc;
-  }
+  float weight = lucene_idf(docCount, docFreq);
 
   const char *sql = (fieldKind == 1)
                         ? "SELECT m.book_id, m.page_id, COUNT(*) AS tf FROM qcv_page_vocab_inst v JOIN page_doc_map m ON m.rowid = v.doc WHERE v.term = ? GROUP BY m.book_id, m.page_id"
@@ -562,14 +528,6 @@ static int execute_query_collect_field_hits(
     return rc;
   }
 
-  sqlite3_stmt *scoreStmt = NULL;
-  rc = sqlite3_prepare_v2(db, "SELECT sqlite_tokenizer_ar_lucene_term_score(?, ?, ?, ?, ?, ?)", -1, &scoreStmt, NULL);
-  if (rc != SQLITE_OK) {
-    sqlite3_finalize(stmt);
-    sqlite3_free(lens);
-    return rc;
-  }
-
   ExecuteQueryHit *hits = NULL;
   int hitCount = 0;
   int hitCap = 0;
@@ -578,44 +536,15 @@ static int execute_query_collect_field_hits(
     int itemId = sqlite3_column_int(stmt, 1);
     float tf = (float)sqlite3_column_double(stmt, 2);
     int rawDocLen = execute_query_lookup_doc_len(lens, lensCount, bookId);
-    rc = sqlite3_bind_double(scoreStmt, 1, (double)weight);
-    if (rc == SQLITE_OK) {
-      rc = sqlite3_bind_double(scoreStmt, 2, (double)tf);
-    }
-    if (rc == SQLITE_OK) {
-      rc = sqlite3_bind_int(scoreStmt, 3, rawDocLen);
-    }
-    if (rc == SQLITE_OK) {
-      rc = sqlite3_bind_double(scoreStmt, 4, 1.2);
-    }
-    if (rc == SQLITE_OK) {
-      rc = sqlite3_bind_double(scoreStmt, 5, 0.75);
-    }
-    if (rc == SQLITE_OK) {
-      rc = sqlite3_bind_double(scoreStmt, 6, (double)avgdl);
-    }
-    if (rc != SQLITE_OK) {
-      break;
-    }
-    rc = sqlite3_step(scoreStmt);
-    if (rc != SQLITE_ROW) {
-      break;
-    }
-    float score = -(float)sqlite3_column_double(scoreStmt, 0);
-    sqlite3_reset(scoreStmt);
-    sqlite3_clear_bindings(scoreStmt);
+    float score = -lucene_term_score(weight, tf, rawDocLen, 1.2f, 0.75f, avgdl);
     rc = execute_query_hits_append(&hits, &hitCount, &hitCap, fieldKind, bookId, itemId, score);
     if (rc != SQLITE_OK) {
       break;
     }
   }
   int finalizeRc = sqlite3_finalize(stmt);
-  int scoreFinalizeRc = sqlite3_finalize(scoreStmt);
   sqlite3_free(lens);
   if (rc == SQLITE_DONE) {
-    rc = SQLITE_OK;
-  }
-  if (rc == SQLITE_ROW) {
     rc = SQLITE_OK;
   }
   if (rc != SQLITE_OK) {
@@ -623,18 +552,11 @@ static int execute_query_collect_field_hits(
     if (finalizeRc != SQLITE_OK) {
       return finalizeRc;
     }
-    if (scoreFinalizeRc != SQLITE_OK) {
-      return scoreFinalizeRc;
-    }
     return rc;
   }
   if (finalizeRc != SQLITE_OK) {
     sqlite3_free(hits);
     return finalizeRc;
-  }
-  if (scoreFinalizeRc != SQLITE_OK) {
-    sqlite3_free(hits);
-    return scoreFinalizeRc;
   }
 
   if (hitCount > 1) {
@@ -2137,13 +2059,7 @@ static int execute_query_collect_phrase_hits(
       sqlite3_free(lens);
       return SQLITE_OK;
     }
-    float idf = 0.0f;
-    rc = execute_query_lucene_idf_via_sql(db, docCount, docFreq, &idf);
-    if (rc != SQLITE_OK) {
-      sqlite3_free(lens);
-      return rc;
-    }
-    weight = execute_query_f32_add(weight, idf);
+    weight = execute_query_f32_add(weight, lucene_idf(docCount, docFreq));
   }
 
   const char *candidateSql =
@@ -2155,13 +2071,9 @@ static int execute_query_collect_phrase_hits(
 
   sqlite3_stmt *candidateStmt = NULL;
   sqlite3_stmt *sourceStmt = NULL;
-  sqlite3_stmt *scoreStmt = NULL;
   rc = sqlite3_prepare_v2(db, candidateSql, -1, &candidateStmt, NULL);
   if (rc == SQLITE_OK) {
     rc = sqlite3_prepare_v2(db, sourceSql, -1, &sourceStmt, NULL);
-  }
-  if (rc == SQLITE_OK) {
-    rc = sqlite3_prepare_v2(db, "SELECT sqlite_tokenizer_ar_lucene_term_score(?, ?, ?, ?, ?, ?)", -1, &scoreStmt, NULL);
   }
   if (rc == SQLITE_OK) {
     char *candidateMatch = NULL;
@@ -2183,7 +2095,6 @@ static int execute_query_collect_phrase_hits(
   if (rc != SQLITE_OK) {
     sqlite3_finalize(candidateStmt);
     sqlite3_finalize(sourceStmt);
-    sqlite3_finalize(scoreStmt);
     sqlite3_free(lens);
     return rc;
   }
@@ -2238,34 +2149,7 @@ static int execute_query_collect_phrase_hits(
     }
 
     int rawDocLen = execute_query_lookup_doc_len(lens, lensCount, bookId);
-    sqlite3_reset(scoreStmt);
-    sqlite3_clear_bindings(scoreStmt);
-    stepRc = sqlite3_bind_double(scoreStmt, 1, (double)weight);
-    if (stepRc == SQLITE_OK) {
-      stepRc = sqlite3_bind_double(scoreStmt, 2, (double)phraseFreq);
-    }
-    if (stepRc == SQLITE_OK) {
-      stepRc = sqlite3_bind_int(scoreStmt, 3, rawDocLen);
-    }
-    if (stepRc == SQLITE_OK) {
-      stepRc = sqlite3_bind_double(scoreStmt, 4, 1.2);
-    }
-    if (stepRc == SQLITE_OK) {
-      stepRc = sqlite3_bind_double(scoreStmt, 5, 0.75);
-    }
-    if (stepRc == SQLITE_OK) {
-      stepRc = sqlite3_bind_double(scoreStmt, 6, (double)avgdl);
-    }
-    if (stepRc != SQLITE_OK) {
-      rc = stepRc;
-      break;
-    }
-    stepRc = sqlite3_step(scoreStmt);
-    if (stepRc != SQLITE_ROW) {
-      rc = stepRc;
-      break;
-    }
-    float score = -(float)sqlite3_column_double(scoreStmt, 0);
+    float score = -lucene_term_score(weight, (float)phraseFreq, rawDocLen, 1.2f, 0.75f, avgdl);
     rc = execute_query_hits_append(&hits, &hitCount, &hitCap, fieldKind, bookId, itemId, score);
     if (rc != SQLITE_OK) {
       break;
@@ -2277,7 +2161,6 @@ static int execute_query_collect_phrase_hits(
   sqlite3_free(phrase.entries);
   int candidateFinalizeRc = sqlite3_finalize(candidateStmt);
   int sourceFinalizeRc = sqlite3_finalize(sourceStmt);
-  int scoreFinalizeRc = sqlite3_finalize(scoreStmt);
   sqlite3_free(lens);
   if (rc == SQLITE_DONE) {
     rc = SQLITE_OK;
@@ -2290,9 +2173,6 @@ static int execute_query_collect_phrase_hits(
     if (sourceFinalizeRc != SQLITE_OK) {
       return sourceFinalizeRc;
     }
-    if (scoreFinalizeRc != SQLITE_OK) {
-      return scoreFinalizeRc;
-    }
     return rc;
   }
   if (candidateFinalizeRc != SQLITE_OK) {
@@ -2302,10 +2182,6 @@ static int execute_query_collect_phrase_hits(
   if (sourceFinalizeRc != SQLITE_OK) {
     sqlite3_free(hits);
     return sourceFinalizeRc;
-  }
-  if (scoreFinalizeRc != SQLITE_OK) {
-    sqlite3_free(hits);
-    return scoreFinalizeRc;
   }
 
   if (hitCount > 1) {

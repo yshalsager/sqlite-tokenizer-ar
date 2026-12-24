@@ -147,6 +147,13 @@ static void udf_sqlite_tokenizer_ar_f32_add(sqlite3_context *context, int argc, 
   sqlite3_result_double(context, (double)out);
 }
 
+static float lucene_idf(float docCount, float docFreq) {
+  if (docCount <= 0.0f || docFreq <= 0.0f) {
+    return 0.0f;
+  }
+  return (float)log(1.0 + ((docCount - docFreq + 0.5) / (docFreq + 0.5)));
+}
+
 static void udf_sqlite_tokenizer_ar_lucene_idf(sqlite3_context *context, int argc, sqlite3_value **argv) {
   if (argc != 2) {
     sqlite3_result_error(context, "sqlite_tokenizer_ar_lucene_idf expects 2 arguments", -1);
@@ -158,12 +165,29 @@ static void udf_sqlite_tokenizer_ar_lucene_idf(sqlite3_context *context, int arg
   }
   float docCount = (float)sqlite3_value_double(argv[0]);
   float docFreq = (float)sqlite3_value_double(argv[1]);
-  if (docCount <= 0.0f || docFreq <= 0.0f) {
-    sqlite3_result_double(context, 0.0);
-    return;
+  sqlite3_result_double(context, lucene_idf(docCount, docFreq));
+}
+
+static float lucene_term_score(float weight, float tf, int rawDocLen, float k1, float b, float avgdl) {
+  if (k1 <= 0.0f || avgdl <= 0.0f || tf <= 0.0f) {
+    return 0.0f;
   }
-  float idf = (float)log(1.0 + ((docCount - docFreq + 0.5) / (docFreq + 0.5)));
-  sqlite3_result_double(context, (double)idf);
+
+  int normByte = lucene_int_to_byte4(rawDocLen);
+  float docLen = (float)lucene_byte4_to_int(normByte);
+  float oneMinusB = (float)(1.0f - b);
+  float scaled = (float)((float)(b * docLen) / avgdl);
+  float norm = (float)(oneMinusB + scaled);
+  float denom = (float)(k1 * norm);
+  if (denom <= 0.0f) {
+    return 0.0f;
+  }
+  float normInverse = (float)(1.0f / denom);
+  float inner = (float)(1.0f + (float)(tf * normInverse));
+  if (inner <= 0.0f) {
+    return 0.0f;
+  }
+  return (float)(weight - (float)(weight / inner));
 }
 
 static void udf_sqlite_tokenizer_ar_lucene_term_score(sqlite3_context *context, int argc, sqlite3_value **argv) {
@@ -187,32 +211,5 @@ static void udf_sqlite_tokenizer_ar_lucene_term_score(sqlite3_context *context, 
   float k1 = (float)sqlite3_value_double(argv[3]);
   float b = (float)sqlite3_value_double(argv[4]);
   float avgdl = (float)sqlite3_value_double(argv[5]);
-
-  if (k1 <= 0.0f || avgdl <= 0.0f || tf <= 0.0f) {
-    sqlite3_result_double(context, 0.0);
-    return;
-  }
-
-  int normByte = lucene_int_to_byte4(rawDocLen);
-  if (normByte < 0) {
-    sqlite3_result_double(context, 0.0);
-    return;
-  }
-  float docLen = (float)lucene_byte4_to_int(normByte);
-  float oneMinusB = (float)(1.0f - b);
-  float scaled = (float)((float)(b * docLen) / avgdl);
-  float norm = (float)(oneMinusB + scaled);
-  float denom = (float)(k1 * norm);
-  if (denom <= 0.0f) {
-    sqlite3_result_double(context, 0.0);
-    return;
-  }
-  float normInverse = (float)(1.0f / denom);
-  float inner = (float)(1.0f + (float)(tf * normInverse));
-  if (inner <= 0.0f) {
-    sqlite3_result_double(context, 0.0);
-    return;
-  }
-  float score = (float)(weight - (float)(weight / inner));
-  sqlite3_result_double(context, (double)score);
+  sqlite3_result_double(context, lucene_term_score(weight, tf, rawDocLen, k1, b, avgdl));
 }
