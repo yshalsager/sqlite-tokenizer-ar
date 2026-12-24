@@ -1768,6 +1768,11 @@ typedef struct ExecuteTermOffsetEntry {
   int cap;
 } ExecuteTermOffsetEntry;
 
+typedef struct ExecutePhraseOffsets {
+  ExecuteTermOffsetEntry *entries;
+  int count;
+} ExecutePhraseOffsets;
+
 static void execute_query_free_phrase_terms(ExecutePhraseTerm *terms, int termCount) {
   if (terms == NULL) {
     return;
@@ -1927,17 +1932,6 @@ static int execute_query_build_phrase_compiled(
   return SQLITE_OK;
 }
 
-static void execute_query_free_term_offsets(ExecuteTermOffsetEntry *entries, int entryCount) {
-  if (entries == NULL) {
-    return;
-  }
-  for (int i = 0; i < entryCount; i++) {
-    sqlite3_free(entries[i].term);
-    sqlite3_free(entries[i].offsets);
-  }
-  sqlite3_free(entries);
-}
-
 static int execute_query_find_term_offsets(const ExecuteTermOffsetEntry *entries, int entryCount, const char *term, int nTerm) {
   for (int i = 0; i < entryCount; i++) {
     if (entries[i].nTerm == nTerm && memcmp(entries[i].term, term, (size_t)nTerm) == 0) {
@@ -1947,122 +1941,34 @@ static int execute_query_find_term_offsets(const ExecuteTermOffsetEntry *entries
   return -1;
 }
 
-static int execute_query_term_offsets_append(
-    ExecuteTermOffsetEntry **entries,
-    int *entryCount,
-    int *entryCap,
-    const char *term,
-    int nTerm,
-    int offset) {
-  int idx = execute_query_find_term_offsets(*entries, *entryCount, term, nTerm);
+static int execute_query_term_offsets_append(void *ctx, int flags, const char *term, int nTerm, int offset, int end) {
+  (void)flags;
+  (void)end;
+  ExecutePhraseOffsets *phrase = ctx;
+  int idx = execute_query_find_term_offsets(phrase->entries, phrase->count, term, nTerm);
   if (idx < 0) {
-    if (*entryCount >= *entryCap) {
-      int required = 0;
-      int rc = ar_checked_int_sum(*entryCount, 1, &required);
-      if (rc != SQLITE_OK) {
-        return rc;
-      }
-      int nextCap = 0;
-      rc = ar_grow_capacity(*entryCap, required, 8, &nextCap);
-      if (rc != SQLITE_OK) {
-        return rc;
-      }
-      ExecuteTermOffsetEntry *next = ar_realloc_array(*entries, nextCap, sizeof(ExecuteTermOffsetEntry));
-      if (next == NULL) {
-        return SQLITE_NOMEM;
-      }
-      *entries = next;
-      *entryCap = nextCap;
-    }
-    idx = *entryCount;
-    int termCap = 0;
-    int rc = ar_checked_int_sum(nTerm, 1, &termCap);
-    if (rc != SQLITE_OK) {
-      return rc;
-    }
-    char *termCopy = sqlite3_malloc64((sqlite3_uint64)termCap);
-    if (termCopy == NULL) {
-      return SQLITE_NOMEM;
-    }
-    memcpy(termCopy, term, (size_t)nTerm);
-    termCopy[nTerm] = '\0';
-    (*entries)[idx].term = termCopy;
-    (*entries)[idx].nTerm = nTerm;
-    (*entries)[idx].offsets = NULL;
-    (*entries)[idx].count = 0;
-    (*entries)[idx].cap = 0;
-    *entryCount = idx + 1;
+    return SQLITE_OK;
   }
-
-  if ((*entries)[idx].count >= (*entries)[idx].cap) {
+  ExecuteTermOffsetEntry *entry = &phrase->entries[idx];
+  if (entry->count >= entry->cap) {
     int required = 0;
-    int rc = ar_checked_int_sum((*entries)[idx].count, 1, &required);
+    int rc = ar_checked_int_sum(entry->count, 1, &required);
     if (rc != SQLITE_OK) {
       return rc;
     }
     int nextCap = 0;
-    rc = ar_grow_capacity((*entries)[idx].cap, required, 8, &nextCap);
+    rc = ar_grow_capacity(entry->cap, required, 8, &nextCap);
     if (rc != SQLITE_OK) {
       return rc;
     }
-    int *nextOffsets = ar_realloc_array((*entries)[idx].offsets, nextCap, sizeof(int));
+    int *nextOffsets = ar_realloc_array(entry->offsets, nextCap, sizeof(int));
     if (nextOffsets == NULL) {
       return SQLITE_NOMEM;
     }
-    (*entries)[idx].offsets = nextOffsets;
-    (*entries)[idx].cap = nextCap;
+    entry->offsets = nextOffsets;
+    entry->cap = nextCap;
   }
-  (*entries)[idx].offsets[(*entries)[idx].count++] = offset;
-  return SQLITE_OK;
-}
-
-static int execute_query_build_term_offsets_from_text(
-    const char *text,
-    int nText,
-    ExecuteTermOffsetEntry **entriesOut,
-    int *entryCountOut) {
-  *entriesOut = NULL;
-  *entryCountOut = 0;
-  if (text == NULL || nText <= 0) {
-    return SQLITE_OK;
-  }
-
-  ArabicTokenizer tokenizer;
-  memset(&tokenizer, 0, sizeof(tokenizer));
-  AnalyzeTermsBuffer analyzed;
-  memset(&analyzed, 0, sizeof(analyzed));
-  int rc = arabic_tokenize(
-      (Fts5Tokenizer *)&tokenizer,
-      &analyzed,
-      FTS5_TOKENIZE_QUERY | ARABIC_TOKENIZE_EMIT_POSITIONS,
-      text,
-      nText,
-      analyze_collect_token_with_position);
-  if (rc == SQLITE_OK) {
-    rc = analyzed.rc;
-  }
-  if (rc != SQLITE_OK) {
-    analyze_terms_buffer_free(&analyzed);
-    return rc;
-  }
-
-  ExecuteTermOffsetEntry *entries = NULL;
-  int entryCount = 0;
-  int entryCap = 0;
-  for (int i = 0; i < analyzed.count; i++) {
-    rc = execute_query_term_offsets_append(
-        &entries, &entryCount, &entryCap, analyzed.terms[i], analyzed.termLens[i], analyzed.positions[i]);
-    if (rc != SQLITE_OK) {
-      break;
-    }
-  }
-  analyze_terms_buffer_free(&analyzed);
-  if (rc != SQLITE_OK) {
-    execute_query_free_term_offsets(entries, entryCount);
-    return rc;
-  }
-  *entriesOut = entries;
-  *entryCountOut = entryCount;
+  entry->offsets[entry->count++] = offset;
   return SQLITE_OK;
 }
 
@@ -2267,6 +2173,13 @@ static int execute_query_collect_phrase_hits(
       rc = sqlite3_bind_text(candidateStmt, 1, candidateMatch, nCandidateMatch, sqlite3_free);
     }
   }
+  ExecutePhraseOffsets phrase = {NULL, phraseTermCount};
+  if (rc == SQLITE_OK) {
+    phrase.entries = ar_malloc_array(phraseTermCount, sizeof(ExecuteTermOffsetEntry));
+    if (phrase.entries == NULL) {
+      rc = SQLITE_NOMEM;
+    }
+  }
   if (rc != SQLITE_OK) {
     sqlite3_finalize(candidateStmt);
     sqlite3_finalize(sourceStmt);
@@ -2275,6 +2188,10 @@ static int execute_query_collect_phrase_hits(
     return rc;
   }
 
+  for (int i = 0; i < phraseTermCount; i++) {
+    phrase.entries[i] = (ExecuteTermOffsetEntry){phraseTerms[i].term, phraseTerms[i].nTerm, NULL, 0, 0};
+  }
+  ArabicTokenizer tokenizer = {0};
   ExecuteQueryHit *hits = NULL;
   int hitCount = 0;
   int hitCap = 0;
@@ -2304,17 +2221,15 @@ static int execute_query_collect_phrase_hits(
       continue;
     }
 
-    ExecuteTermOffsetEntry *entries = NULL;
-    int entryCount = 0;
-    int entryRc = execute_query_build_term_offsets_from_text(rawText, nRawText, &entries, &entryCount);
-    if (entryRc != SQLITE_OK) {
-      execute_query_free_term_offsets(entries, entryCount);
-      rc = entryRc;
-      break;
+    for (int i = 0; i < phraseTermCount; i++) {
+      phrase.entries[i].count = 0;
     }
+    rc = arabic_tokenize((Fts5Tokenizer *)&tokenizer, &phrase, FTS5_TOKENIZE_QUERY | ARABIC_TOKENIZE_EMIT_POSITIONS,
+                         rawText, nRawText, execute_query_term_offsets_append);
     int phraseFreq = 0;
-    rc = execute_query_count_phrase_frequency(entries, entryCount, phraseTerms, phraseTermCount, phraseSlop, &phraseFreq);
-    execute_query_free_term_offsets(entries, entryCount);
+    if (rc == SQLITE_OK) {
+      rc = execute_query_count_phrase_frequency(phrase.entries, phraseTermCount, phraseTerms, phraseTermCount, phraseSlop, &phraseFreq);
+    }
     if (rc != SQLITE_OK) {
       break;
     }
@@ -2356,6 +2271,10 @@ static int execute_query_collect_phrase_hits(
       break;
     }
   }
+  for (int i = 0; i < phraseTermCount; i++) {
+    sqlite3_free(phrase.entries[i].offsets);
+  }
+  sqlite3_free(phrase.entries);
   int candidateFinalizeRc = sqlite3_finalize(candidateStmt);
   int sourceFinalizeRc = sqlite3_finalize(sourceStmt);
   int scoreFinalizeRc = sqlite3_finalize(scoreStmt);
