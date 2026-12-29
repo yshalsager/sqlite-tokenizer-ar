@@ -125,6 +125,24 @@ class ExecuteQueryTest(unittest.TestCase):
         pages = ['alpha beta', 'alpha في beta', 'beta alpha']
         self.check(pages, {'page:"alpha beta"': [1], 'page:"alpha beta"^2': [1], 'page:"alpha في beta"': [2], 'page:"alpha beta"~1': [1, 2]})
 
+    def test_phrases_in_combined_queries_check_positions(self):
+        self.check(
+            ['alpha beta', 'alpha في beta', 'beta alpha', 'alpha في beta gamma', 'gamma', 'alpha beta gamma delta'],
+            {
+                '("alpha beta")': [1, 6],
+                '+"alpha beta" -zz': [1, 6],
+                'alpha NOT "alpha beta"': [2, 3, 4],
+                '"alpha beta" OR gam*': [1, 4, 5, 6],
+                'gam* NOT (delta OR "alpha beta")': [4, 5],
+                '("alpha beta" OR "beta gamma") AND gam*': [4, 6],
+                'page:(+"alpha في beta" -gamma)': [2],
+            },
+        )
+
+    def test_combined_phrase_limit_counts_only_real_matches(self):
+        conn = corpus(['alpha في beta'] * 20 + ['alpha beta filler filler filler'])
+        self.assertEqual(search(conn, '("alpha beta")', limit=1), [21])
+
     def test_no_hit_placeholder_is_not_searched(self):
         self.check(['a __nohit__ x', 'alpha'], {'qqq~1': [], 'title:zz': [], 'title:zz OR alpha': [2], 'alpha NOT title:zz': [2], '__nohit__': [1]})
 

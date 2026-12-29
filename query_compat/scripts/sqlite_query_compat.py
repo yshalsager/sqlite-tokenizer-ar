@@ -1425,6 +1425,7 @@ class LuceneRanker:
         phrase_terms: list[str],
         phrase_positions: list[int],
         slop: int,
+        exact: bool = False,
     ) -> int:
         if len(phrase_terms) < 2:
             return 0
@@ -1452,6 +1453,8 @@ class LuceneRanker:
                 minimum_extra = (offset - first_offset) - phrase_positions[term_index]
                 if minimum_extra > slop:
                     break
+                if exact and minimum_extra != 0:
+                    continue
                 count += dfs(term_index + 1, first_offset, offset)
             return count
 
@@ -1567,10 +1570,26 @@ class LuceneRanker:
             if not source_offsets:
                 continue
             term_offsets = {term: source_offsets[term] for term in phrase_terms if term in source_offsets}
-            freq = self._count_phrase_frequency(term_offsets, phrase_terms, phrase_positions, slop)
+            freq = self._count_phrase_frequency(term_offsets, phrase_terms, phrase_positions, slop, exact=slop == 0)
             if freq > 0:
                 out.append((int(book_id), int(item_id), int(freq)))
         return out
+
+    def false_phrase_rowids(self, field: str, terms: tuple[str, ...], positions: tuple[int, ...], slop: int) -> list[int]:
+        offsets = [position - positions[0] for position in positions]
+        placeholders = ', '.join('?' for _ in set(terms))
+        rowids = [
+            int(rowid)
+            for (rowid,) in self.conn.execute(
+                f'SELECT DISTINCT doc FROM {self._field_config(field)[3]} WHERE term IN ({placeholders})', tuple(set(terms))
+            )
+        ]
+        self._load_source_positions_for_rowids(field, [rowid for rowid in rowids if (field, rowid) not in self.source_positions_cache])
+        return [
+            rowid
+            for rowid in rowids
+            if self._count_phrase_frequency(self._source_positions_cache_get((field, rowid)) or {}, list(terms), offsets, slop, exact=slop == 0) == 0
+        ]
 
     def score_phrase_terms(self, field: str, terms: list[str], positions: list[int], slop: int, limit: int) -> list[dict]:
         if len(terms) < 2:

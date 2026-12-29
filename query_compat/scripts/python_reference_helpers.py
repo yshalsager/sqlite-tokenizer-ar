@@ -793,6 +793,8 @@ def build_execution_plan_reference(
     runtime_field: str,
     query: str,
     options: SearchOptions,
+    phrases: set[tuple] | None = None,
+    disabled_phrases: frozenset[tuple] = frozenset(),
 ) -> SqliteExecutionPlan:
     def compile_operand(kind: str, value: str) -> str | None:
         def compile_phrase_operand(phrase_value: str, explicit_slop: int) -> str | None:
@@ -801,6 +803,11 @@ def build_execution_plan_reference(
                 return None
             if len(terms) == 1:
                 return quote_analyzed_terms_reference(conn, terms[:1])
+            phrase = (tuple(terms), tuple(rel_positions), max(0, int(explicit_slop)))
+            if phrases is not None:
+                phrases.add(phrase)
+            if phrase in disabled_phrases:
+                return quote_match_term_reference('__nohit__')
             implicit_slop = max(0, rel_positions[-1] - (len(terms) - 1))
             effective_slop = max(0, int(explicit_slop)) + implicit_slop
             if effective_slop <= 0:
@@ -827,12 +834,16 @@ def build_execution_plan_reference(
             scope, inner_query = value.split('\t', 1)
             if scope != runtime_field:
                 return quote_match_term_reference('__nohit__')
-            return compile_match_expression(conn, fts_table, runtime_field, inner_query, options)
+            return build_execution_plan_reference(
+                conn, fts_table, runtime_field, inner_query, options, phrases, disabled_phrases
+            ).match_expression
         if kind == 'field_group_boost':
             scope, _boost_raw, inner_query = value.split('\t', 2)
             if scope != runtime_field:
                 return quote_match_term_reference('__nohit__')
-            return compile_match_expression(conn, fts_table, runtime_field, inner_query, options)
+            return build_execution_plan_reference(
+                conn, fts_table, runtime_field, inner_query, options, phrases, disabled_phrases
+            ).match_expression
         return compile_token_expression_reference(conn, fts_table, runtime_field, value, options)
 
     def build_from_compiled_clauses(clauses: list[tuple[str, str]]) -> str:
@@ -879,6 +890,43 @@ def compile_match_expression_reference(
     options: SearchOptions,
 ) -> str:
     return build_execution_plan_reference(conn, fts_table, runtime_field, query, options).match_expression
+
+
+def search_bm25_reference(
+    conn: sqlite3.Connection,
+    field: str,
+    query: str,
+    options: SearchOptions,
+    limit: int,
+    ranker: 'LuceneRanker',
+) -> list[dict]:
+    """The index has no gaps where stopwords were, so rows with a false phrase match are searched again without that phrase."""
+    fts_table = f'{field}_fts'
+    phrases: set[tuple] = set()
+    build_execution_plan_reference(conn, fts_table, field, query, options, phrases)
+    false_phrases: dict[int, set[tuple]] = {}
+    for phrase in phrases:
+        for rowid in ranker.false_phrase_rowids(field, *phrase):
+            false_phrases.setdefault(rowid, set()).add(phrase)
+    hits: list[dict] = []
+    for disabled in {frozenset(), *map(frozenset, false_phrases.values())}:
+        expr = build_execution_plan_reference(conn, fts_table, field, query, options, None, disabled).match_expression
+        rows = conn.execute(
+            f"""
+            SELECT m.rowid, m.book_id, m.{field}_id, bm25({fts_table})
+            FROM {fts_table}
+            JOIN {field}_doc_map m ON m.rowid = {fts_table}.rowid
+            WHERE {fts_table} MATCH ?
+            """,
+            (expr,),
+        )
+        hits.extend(
+            {'field': field, 'book_id': int(b), 'item_id': int(i), 'score': float(score)}
+            for rowid, b, i, score in rows
+            if false_phrases.get(rowid, frozenset()) == disabled
+        )
+    hits.sort(key=lambda hit: (hit['score'], hit['book_id'], hit['item_id']))
+    return hits[:limit]
 
 
 def search_field_reference(
@@ -945,18 +993,7 @@ def search_field_reference(
             ).fetchall()
             hits = [{'field': 'page', 'book_id': int(b), 'item_id': int(i), 'score': -1.0} for b, i in rows]
             return expr, apply_boost_factor_reference(hits, boost_factor, conn)
-        rows = conn.execute(
-            """
-            SELECT m.book_id, m.page_id AS item_id, bm25(page_fts) AS score
-            FROM page_fts
-            JOIN page_doc_map m ON m.rowid = page_fts.rowid
-            WHERE page_fts MATCH ?
-            ORDER BY score, m.book_id, m.page_id
-            LIMIT ?
-            """,
-            (expr, limit),
-        ).fetchall()
-        hits = [{'field': 'page', 'book_id': int(b), 'item_id': int(i), 'score': float(s)} for b, i, s in rows]
+        hits = search_bm25_reference(conn, 'page', ranking_query, options, limit, ranker)
         hits = apply_boost_factor_reference(hits, boost_factor, conn)
         return expr, apply_clause_term_boosts_reference(conn, hits, ranking_query, 'page', ranker, 'page_fts', options)
 
@@ -988,18 +1025,7 @@ def search_field_reference(
             ).fetchall()
             hits = [{'field': 'title', 'book_id': int(b), 'item_id': int(i), 'score': -1.0} for b, i in rows]
             return expr, apply_boost_factor_reference(hits, boost_factor, conn)
-        rows = conn.execute(
-            """
-            SELECT m.book_id, m.title_id AS item_id, bm25(title_fts) AS score
-            FROM title_fts
-            JOIN title_doc_map m ON m.rowid = title_fts.rowid
-            WHERE title_fts MATCH ?
-            ORDER BY score, m.book_id, m.title_id
-            LIMIT ?
-            """,
-            (expr, limit),
-        ).fetchall()
-        hits = [{'field': 'title', 'book_id': int(b), 'item_id': int(i), 'score': float(s)} for b, i, s in rows]
+        hits = search_bm25_reference(conn, 'title', ranking_query, options, limit, ranker)
         hits = apply_boost_factor_reference(hits, boost_factor, conn)
         return expr, apply_clause_term_boosts_reference(conn, hits, ranking_query, 'title', ranker, 'title_fts', options)
 
