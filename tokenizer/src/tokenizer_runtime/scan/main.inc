@@ -120,7 +120,7 @@ static int arabic_tokenize(
   return rc;
 }
 
-/* What FTS5 calls. Only MATCH strings may carry the analyzed prefix: internal callers pass user and page text. */
+/* What FTS5 calls. Only MATCH strings may carry the analyzed prefix or the no-hit placeholder: internal callers pass user and page text. */
 static int arabic_tokenize_fts5(
     Fts5Tokenizer *pTokenizer,
     void *pCtx,
@@ -131,6 +131,9 @@ static int arabic_tokenize_fts5(
   if ((flags & FTS5_TOKENIZE_QUERY) != 0 && nText > ANALYZED_QUERY_PREFIX_LEN &&
       memcmp(pText, ANALYZED_QUERY_PREFIX, ANALYZED_QUERY_PREFIX_LEN) == 0) {
     return emit_analyzed_query(pCtx, pText, nText, xToken);
+  }
+  if ((flags & FTS5_TOKENIZE_QUERY) != 0 && nText == NO_HIT_QUERY_LEN && memcmp(pText, NO_HIT_QUERY, NO_HIT_QUERY_LEN) == 0) {
+    return xToken(pCtx, 0, ANALYZED_QUERY_PREFIX, ANALYZED_QUERY_PREFIX_LEN, 0, nText);
   }
   return arabic_tokenize(pTokenizer, pCtx, flags, pText, nText, xToken);
 }

@@ -7,6 +7,9 @@
 /* FTS5 analyzes every MATCH string. Text after this prefix is already analyzed and is split on spaces only. */
 #define ANALYZED_QUERY_PREFIX "\xEE\x80\x81" /* U+E001 */
 #define ANALYZED_QUERY_PREFIX_LEN 3
+/* Stands for "matches nothing" in MATCH strings, and is searched as a term the index cannot hold. */
+#define NO_HIT_QUERY "__nohit__"
+#define NO_HIT_QUERY_LEN 9
 /* Lucene's StandardTokenizer splits longer words at this many UTF-16 units. */
 #define TOKEN_MAX_UTF16_UNITS 255
 /* Large enough for expanded presentation forms: four two-byte letters per unit. */

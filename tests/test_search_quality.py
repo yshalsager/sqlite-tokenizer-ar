@@ -121,6 +121,13 @@ class ExecuteQueryTest(unittest.TestCase):
             self.skipTest('no en_US.UTF-8 locale')
         self.check(['2024', '٢٠٢٤', '24'], {'٢٠٢٤': [1, 2], '+٢٠٢٤ -24 -25': [1, 2]})
 
+    def test_scoped_phrases_check_positions_like_plain_ones(self):
+        pages = ['alpha beta', 'alpha في beta', 'beta alpha']
+        self.check(pages, {'page:"alpha beta"': [1], 'page:"alpha beta"^2': [1], 'page:"alpha في beta"': [2], 'page:"alpha beta"~1': [1, 2]})
+
+    def test_no_hit_placeholder_is_not_searched(self):
+        self.check(['a __nohit__ x', 'alpha'], {'qqq~1': [], 'title:zz': [], 'title:zz OR alpha': [2], 'alpha NOT title:zz': [2], '__nohit__': [1]})
+
     def test_many_words(self):
         words = [f'word{i}' for i in range(25)]
         self.check([' '.join(words), 'word7', 'other'], {' '.join(words): [1, 2], ' AND '.join(words): [1]})

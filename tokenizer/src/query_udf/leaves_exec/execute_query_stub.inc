@@ -3718,12 +3718,7 @@ static void udf_sqlite_tokenizer_ar_execute_query_json(sqlite3_context *context,
         rc = execute_query_score_simple_boolean_field(db, 1, &tokenA, &tokenB, opAnd, limit, &pageHits, &pageHitCount);
       }
     } else if (modePhrase) {
-      if (phraseScopeFieldKind != 0) {
-        scoresAreF32 = 0;
-        rc = execute_query_collect_bm25_hits(db, 1, compiledExpr, nCompiledExpr, limit, &pageHits, &pageHitCount);
-      } else {
-        rc = execute_query_collect_phrase_hits(db, 1, phraseTerms, phraseTermCount, phraseSlop, limit, &pageHits, &pageHitCount);
-      }
+      rc = execute_query_collect_phrase_hits(db, 1, phraseTerms, phraseTermCount, phraseSlop, limit, &pageHits, &pageHitCount);
       if (rc == SQLITE_OK) {
         execute_query_apply_boost_inplace(pageHits, pageHitCount, phraseBoost);
         if (fabs((double)(phraseBoost - 1.0f)) >= 1e-12) {
@@ -3796,12 +3791,7 @@ static void udf_sqlite_tokenizer_ar_execute_query_json(sqlite3_context *context,
         rc = execute_query_score_simple_boolean_field(db, 2, &tokenA, &tokenB, opAnd, limit, &titleHits, &titleHitCount);
       }
     } else if (modePhrase) {
-      if (phraseScopeFieldKind != 0) {
-        scoresAreF32 = 0;
-        rc = execute_query_collect_bm25_hits(db, 2, compiledExpr, nCompiledExpr, limit, &titleHits, &titleHitCount);
-      } else {
-        rc = execute_query_collect_phrase_hits(db, 2, phraseTerms, phraseTermCount, phraseSlop, limit, &titleHits, &titleHitCount);
-      }
+      rc = execute_query_collect_phrase_hits(db, 2, phraseTerms, phraseTermCount, phraseSlop, limit, &titleHits, &titleHitCount);
       if (rc == SQLITE_OK) {
         execute_query_apply_boost_inplace(titleHits, titleHitCount, phraseBoost);
         if (fabs((double)(phraseBoost - 1.0f)) >= 1e-12) {

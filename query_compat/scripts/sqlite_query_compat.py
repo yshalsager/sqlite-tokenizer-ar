@@ -1381,7 +1381,13 @@ class LuceneRanker:
     def score_simple_phrase(self, field: str, query: str, limit: int) -> list[dict] | None:
         parsed = self.parse_phrase_terms(query)
         if parsed is None:
-            return None
+            scoped = parse_single_phrase_clause_with_udf(self.conn, query)
+            if scoped is None:
+                return None
+            scope, phrase_text, slop, _boost = scoped
+            if scope is not None and scope != field:
+                return []
+            parsed = (*analyze_phrase_terms_with_positions(self.conn, phrase_text), slop)
         terms, positions, slop = parsed
         if len(terms) == 0:
             return []
