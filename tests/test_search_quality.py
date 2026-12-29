@@ -139,6 +139,13 @@ class ExecuteQueryTest(unittest.TestCase):
             },
         )
 
+    def test_required_phrase_keeps_its_boost(self):
+        conn = corpus(['alpha beta', 'gamma'])
+        sql = "SELECT json_extract(sqlite_tokenizer_ar_execute_query_json(?,'page',5,'{}'), '$.hits[0].score')"
+        for query in ('"alpha beta"^2', 'page:"alpha beta"^2'):
+            with self.subTest(query=query):
+                self.assertEqual(scalar(conn, sql, '+' + query), scalar(conn, sql, query))
+
     def test_combined_phrase_limit_counts_only_real_matches(self):
         conn = corpus(['alpha في beta'] * 20 + ['alpha beta filler filler filler'])
         self.assertEqual(search(conn, '("alpha beta")', limit=1), [21])

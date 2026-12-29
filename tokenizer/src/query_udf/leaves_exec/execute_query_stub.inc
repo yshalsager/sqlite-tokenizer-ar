@@ -3327,7 +3327,11 @@ static void udf_sqlite_tokenizer_ar_execute_query_json(sqlite3_context *context,
       }
       ParsedPhraseTermBooleanClause parsedSinglePhrase;
       int parsedNext = 0;
-      if (parse_phrase_term_boolean_phrase_clause(query, queryStart, queryEnd, &parsedSinglePhrase, &parsedNext)) {
+      int phraseStart = queryStart;
+      while (phraseStart < queryEnd && (query[phraseStart] == '+' || is_ascii_space((unsigned char)query[phraseStart]))) {
+        phraseStart++;
+      }
+      if (parse_phrase_term_boolean_phrase_clause(query, phraseStart, queryEnd, &parsedSinglePhrase, &parsedNext)) {
         while (parsedNext < queryEnd && is_ascii_space((unsigned char)query[parsedNext])) {
           parsedNext++;
         }

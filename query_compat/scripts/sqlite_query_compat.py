@@ -1292,7 +1292,7 @@ class LuceneRanker:
         return terms, positions, slop
 
     def score_simple_term(self, field: str, term: str, limit: int) -> list[dict]:
-        if term == '':
+        if term in {'', '__nohit__'}:
             return []
         cache_key = (field, term)
         cached = self.term_score_cache.get(cache_key)
@@ -1379,12 +1379,14 @@ class LuceneRanker:
         return merged[:limit]
 
     def score_simple_phrase(self, field: str, query: str, limit: int) -> list[dict] | None:
+        query = query.lstrip('+ ')
+        boost = 1.0
         parsed = self.parse_phrase_terms(query)
         if parsed is None:
             scoped = parse_single_phrase_clause_with_udf(self.conn, query)
             if scoped is None:
                 return None
-            scope, phrase_text, slop, _boost = scoped
+            scope, phrase_text, slop, boost = scoped
             if scope is not None and scope != field:
                 return []
             parsed = (*analyze_phrase_terms_with_positions(self.conn, phrase_text), slop)
@@ -1392,8 +1394,10 @@ class LuceneRanker:
         if len(terms) == 0:
             return []
         if len(terms) == 1:
-            return self.score_simple_term(field, terms[0], limit)
-        return self.score_phrase_terms(field, terms, positions, slop, limit)
+            hits = self.score_simple_term(field, terms[0], limit)
+        else:
+            hits = self.score_phrase_terms(field, terms, positions, slop, limit)
+        return apply_boost_factor(hits, boost, self.conn)
 
     def score_phrase_pair(self, field: str, term_a: str, term_b: str, limit: int) -> list[dict]:
         return self.score_phrase_terms(field, [term_a, term_b], [0, 1], 0, limit)
